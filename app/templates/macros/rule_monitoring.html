@@ -1,7 +1,7 @@
 {#
   Rule Monitoring's rows: a cause's rules, or a rule's findings. Shared by the grouped list
   (partials/rule_monitoring_list.html) and a group's rules loaded when it is opened
-  (partials/rule_monitoring_rows.html). Import ``with context``: they read ``now``, ``can_fix``, ``filters`` and ``filter_include``.
+  (partials/rule_monitoring_rows.html). Import ``with context``: they read ``now``, ``can_fix``, ``can_tune`` (muting, #133), ``filters`` and ``filter_include``.
 #}
 {% from "macros/icons.html" import icon, icon_text %}
 
@@ -97,7 +97,7 @@ hx-target="#modal-container" hx-swap="innerHTML" hx-include="unset" hx-trigger="
    opening the rule window. #}
 {% macro mute_cell(f) -%}
 <td class="rmon-mute">
-{%- if f.rule_id and can_fix and filters.show == 'open' %}
+{%- if f.rule_id and can_tune and filters.show == 'open' %}
 {%- if f.mute %}
 <button name="Unmute Rule" type="button" class="btn-icon"
         hx-post="/api/rule-monitoring/unmute" hx-vals='{{ {"rule_id": f.rule_id, "siem_id": f.siem_id, "space": f.space, "issue": f.mute.issue, "cause": f.mute.cause} | tojson }}'
@@ -120,7 +120,7 @@ hx-target="#modal-container" hx-swap="innerHTML" hx-include="unset" hx-trigger="
 {%- if f.ack %}
 {%- if cause_above %}<div class="rmon-muted text-muted">Muted with its cause: use <strong>Unmute cause</strong> above.</div>
 {%- else %}<div class="rmon-muted text-muted">Muted with its cause by {{ f.ack.by }} on {{ f.ack.at.strftime('%Y-%m-%d') }}{% if f.ack.note %}: {{ f.ack.note }}{% else %}.{% endif %}</div>
-{%- if can_fix and filters.show == 'open' %}
+{%- if can_tune and filters.show == 'open' %}
 <div class="rmon-fix"><button name="Unmute Cause" type="button" class="btn btn-secondary btn-sm"
         hx-post="/api/rule-monitoring/unmute-cause" hx-vals='{{ {"issue": f.issue, "cause": f.cause, "siem_id": f.ack_siem_ids | join(","), "space": f.space} | tojson }}'
         hx-trigger="click consume" hx-target="#modal-container" hx-swap="innerHTML" hx-include="unset"

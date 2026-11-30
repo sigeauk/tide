@@ -22,7 +22,7 @@
         <h1 class="page-title-hero">Elastic Rules {{ help_button('elastic') }}</h1>
         <p class="page-subtitle">Elastic's detection rules, built into TIDE{% if source.date %} as of {{ source.date }}{% endif %}, to read and deploy to your SIEMs.</p>
     </div>
-    {% if facets.rule_count and (not user or user.can_write('page:baselines')) %}
+    {% if facets.rule_count and (not user or user.can_write('coverage')) %}
     <div class="rh-more" data-more>
         {{ more_button('More actions', title='Create a baseline', attrs='name="Elastic Actions"') }}
         <div class="rh-more__menu" role="menu" hidden>

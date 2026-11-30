@@ -20,6 +20,7 @@ import logging
 
 from app.api.rules import rule_window
 from app.services.rule_diff import build_rule_diff
+from app.log import rule_label, siem_label
 
 logger = logging.getLogger(__name__)
 
@@ -476,7 +477,8 @@ def _own_rule_id_result(result, entry: dict):
     """``(status, message, new_rule_id)`` from pending_actions.finish; the new rule id only on success."""
     status, message, key = result
     if status == 200:
-        logger.info("Rule %s in %s/%s given its own rule id %s by %s", entry.get("old_id"), entry["siem_id"],
+        logger.info("Rule %s in %s/%s given its own rule id %s by %s", rule_label(entry.get("name"), entry.get("old_id")),
+                    siem_label(entry["siem_id"]),
                     entry["space"], entry["new_id"], entry.get("username"))
     return status, message, key[0] if status == 200 else None
 
@@ -600,7 +602,7 @@ def _copy_compare(request: Request, db, user, client_id: str, item: Optional[tup
     ``(kind, message)`` of the choice just made, shown at the top."""
     username = user.name or user.username if user else "TIDE"
     ctx = _copy_compare_context(db, user.id if user else None, username, client_id, item) if item else {}
-    ctx.update(back=back, walk=walk, outcome=outcome, can_apply=not user or user.can_write("page:rules"))
+    ctx.update(back=back, walk=walk, outcome=outcome, can_apply=not user or user.can_write("rules"))
     response = request.app.state.templates.TemplateResponse(request, "components/rule_copy_compare.html", ctx)
     if outcome:
         response.headers["HX-Trigger"] = "refreshRules"
@@ -674,7 +676,8 @@ def _delete_copy_sync(db, user_id: str, username: str, client_id: str, rule_id: 
     db.record_rule_history(rule_id=rule_id, siem_id=siem_id, space=space, client_id=client_id, action="copy_deleted",
                            actor_user_id=user_id, actor_name=username, detail={"message": text, "copy_id": copy_id})
     pending_actions.forget_copy(db, client_id, (rule_id, siem_id, space), copy_id)
-    logger.info("Custom copy %s of rule %s in %s/%s deleted by %s", copy_id, rule_id, siem_id, space, username)
+    logger.info("Custom copy %s of rule %s in %s/%s deleted by %s", copy_id, rule_label(rule.name, rule_id),
+                siem_label(siem), space, username)
     return 200, text
 
 

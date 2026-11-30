@@ -44,6 +44,8 @@ from app.services.log_context import (
     error_log,
 )
 configure_logging(level=logging.INFO)
+from app.log import client_label
+
 logger = logging.getLogger(__name__)
 
 
@@ -157,8 +159,11 @@ def _start_sync_job(client_id: str, message: str = "Initialising sync…", *, ac
 
 
 def sync_running(client_id: str) -> bool:
-    """Is a rule sync running for this client now (Diagnostics fixes wait for it)."""
-    return any(j["state"] == "running" and j.get("client_id") == client_id for j in list(_sync_jobs.values()))
+    """Is a rule sync running for this client now (Diagnostics fixes wait for it): one started here as a
+    job, or one started anywhere else (a simulation, a rule's own refresh; ``sync_gate``)."""
+    from app.services import sync_gate
+    return (any(j["state"] == "running" and j.get("client_id") == client_id for j in list(_sync_jobs.values()))
+            or sync_gate.syncing(client_id))
 
 
 def _update_sync_job(job_id: str, state: str, message: str = "", rule_count: int = 0):
@@ -172,6 +177,16 @@ def _update_sync_job(job_id: str, state: str, message: str = "", rule_count: int
     if state in ("complete", "error"):
         job["finished_at"] = time.time()
         job["rule_count"] = rule_count
+
+
+def _rules_ready(job_id: str, count: int) -> None:
+    """A sync's rules are up to date and its checks have begun (its first stage ended): the tracker says so,
+    and refreshes the rules once (/api/sync/status)."""
+    job = _sync_jobs.get(job_id)
+    if job is None:
+        return
+    job["rules_ready"] = count
+    job["message"] = f"Rules up to date ({count}). Checking them: data, alerts and Rule Monitoring…"
 
 
 def get_last_sync_time(rules=None) -> str:
@@ -227,7 +242,7 @@ async def scheduled_sync(force_mapping=False, client_id: str | None = None, job_
         )
         return
     logger.info(
-        f"Per-tenant sync triggered (client_id={client_id})"
+        f"Per-tenant sync triggered (client {client_label(client_id)})"
     )
 
     from app.services import sync_runs
@@ -240,11 +255,17 @@ async def scheduled_sync(force_mapping=False, client_id: str | None = None, job_
         from app.services.sync import trigger_sync
 
         if job_id:
-            _update_sync_job(job_id, "running", "Fetching detection rules…")
+            # One sync of a client at a time (sync_gate): this one takes its turn after one already running.
+            from app.services import sync_gate
+            _update_sync_job(job_id, "running", "Waiting for a sync of this client that is already running…"
+                             if sync_gate.syncing(client_id) else "Fetching detection rules…")
 
         # Run the actual sync
-        result = await trigger_sync(client_id=client_id, force_mapping=force_mapping,
-                                    only_siem_id=only_siem_id, only_space=only_space, run_id=job_id)
+        result = await trigger_sync(
+            client_id=client_id, force_mapping=force_mapping, only_siem_id=only_siem_id, only_space=only_space,
+            run_id=job_id,
+            on_turn=(lambda: _update_sync_job(job_id, "running", "Fetching detection rules…")) if job_id else None,
+            on_rules=(lambda count: _rules_ready(job_id, count)) if job_id else None)
 
         count = result if isinstance(result, int) else 0
         missed = _destinations_missed(client_id, started, only_siem_id, only_space)
@@ -281,7 +302,7 @@ def _destinations_missed(client_id: str, since: datetime, only_siem_id: Optional
         with tenant_context_for(client_id):
             offline = db.get_offline_scopes()
     except Exception as exc:  # noqa: BLE001 - the verdict is a nicety, never a reason to fail the sync
-        logger.debug("Could not read reachability for %s: %s", client_id, exc)
+        logger.debug("Could not read reachability for client %s: %s", client_label(client_id), exc)
         return []
     out = []
     for (siem_id, space), info in offline.items():
@@ -903,111 +924,77 @@ class AuthMiddleware(BaseHTTPMiddleware):
         "/csp-report",          # browsers report Content-Security-Policy violations, sign-in page too
     }
     
-    # URL path → resource name mapping for permission checks
+    # URL path → the permission group (app/services/permissions.py) a role needs Read on to open it;
+    # the most specific entry wins, "*" matching one path segment. What a path needs Write on, for
+    # POST/PUT/DELETE/PATCH, is in API_WRITE_RESOURCE_MAP. Paths in neither are open to anyone signed
+    # in, and each route checks its own (Management and a client's page: ADMIN; Diagnostics: SUPPORT
+    # or a super admin; a player's Simulation: its players; Profile: the user themself).
     PATH_RESOURCE_MAP = {
-        "/": "page:home",
-        "/dashboard": "page:dashboard",
-        "/systems": "page:systems",
-        "/cve-overview": "page:cve_overview",
-        "/baselines": "page:baselines",
-        "/backlog": "page:detection_backlog",
-        "/api/backlog": "page:detection_backlog",
-        "/rules": "page:rules",
-        # Rule Monitoring is Rule Health's: whoever can see rules sees what needs action.
-        "/rule-monitoring": "page:rules",
-        "/api/rule-monitoring": "page:rules",
-        # The Rule Tuning page, recording outcomes and marking rules for tuning (rule_tuning).
-        "/rule-tuning": "page:rule_tuning",
-        "/api/rule-tuning": "page:rule_tuning",
-        "/sigma": "page:sigma",
-        "/elastic": "page:elastic",
-        "/hunting": "page:hunting",
-        "/threats": "page:threats",
-        "/heatmap": "page:heatmap",
-        "/mitre": "page:mitre",
-        "/mitre/tactic": "page:mitre_tactic",
-        "/api/mitre/grid/tactic": "page:mitre_tactic",
-        "/api/mitre/window/tactic": "page:mitre_tactic",
-        "/mitre/technique": "page:mitre_technique",
-        "/mitre/groups": "page:mitre_groups",
-        "/api/mitre/grid/groups": "page:mitre_groups",
-        "/api/mitre/window/groups": "page:mitre_groups",
-        "/api/mitre/grid/technique": "page:mitre_technique",
-        "/api/mitre/window/technique": "page:mitre_technique",
-        "/mitre/software": "page:mitre_software",
-        "/api/mitre/grid/software": "page:mitre_software",
-        "/api/mitre/window/software": "page:mitre_software",
-        "/mitre/campaigns": "page:mitre_campaigns",
-        "/api/mitre/grid/campaigns": "page:mitre_campaigns",
-        "/api/mitre/window/campaigns": "page:mitre_campaigns",
-        "/mitre/mitigations": "page:mitre_mitigations",
-        "/api/mitre/grid/mitigations": "page:mitre_mitigations",
-        "/api/mitre/window/mitigations": "page:mitre_mitigations",
-
-        "/api/dashboard": "page:dashboard",
-        "/api/heatmap": "page:heatmap",
-        "/api/threats": "page:threats",
-        "/api/rules": "page:rules",
-        "/api/promotion": "page:promotion",
-        "/api/sigma": "page:sigma",
-        "/api/elastic": "page:elastic",
-        "/api/hunting": "page:hunting",
-        "/api/inventory": "page:systems",
-        # Known gap / N/A marks on a system's techniques.
-        "/api/blind-spots": "page:systems",
-        "/api/settings": "page:settings",
-        "/api/clients": "page:clients",
-        "/api/management": "page:management",
-        # Superadmin only (the routes require it); the resource is for the Role Templates matrix.
-        "/diagnostics": "page:diagnostics",
-        "/settings/diagnostics": "page:diagnostics",
-        "/settings/docs": "page:documentation",
-        "/settings/changelog": "page:documentation",
-        "/api/diagnostics": "page:diagnostics",
-        # Simulations (#118): the Sim Admin's page, and the players' page (a player sees only the
-        # simulations they were chosen for: each route checks).
-        "/simulations": "page:simulations",
-        "/api/simulations": "page:simulations",
-        "/simulation": "page:simulation",
-        "/api/simulation": "page:simulation",
+        "/": "overview",
+        "/dashboard": "overview",
+        "/api/dashboard": "overview",
+        "/api/home": "overview",              # making a dashboard one's own Home: Read is enough (it is no write to the dashboard)
+        "/systems": "coverage",
+        "/baselines": "coverage",
+        "/backlog": "coverage",
+        "/cve-overview": "coverage",
+        "/api/backlog": "coverage",
+        "/api/inventory": "coverage",
+        "/api/blind-spots": "coverage",       # known gap / N/A marks on a system's techniques
+        "/api/baselines": "coverage",
+        "/api/heatmap/generate-baseline": "coverage",   # Create baseline on Threat Landscape and the heatmap
+        # Rule Monitoring is Rule Health's: whoever can see rules sees what needs action. Move,
+        # Duplicate, Compare, Merge and Restore are the rule window's (/api/promotion).
+        "/rules": "rules",
+        "/rule-monitoring": "rules",
+        "/api/rules": "rules",
+        "/api/rule-monitoring": "rules",
+        "/api/promotion": "rules",
+        "/rule-tuning": "tuning",
+        "/api/rule-tuning": "tuning",
+        "/sigma": "libraries",
+        "/elastic": "libraries",
+        "/hunting": "libraries",
+        "/api/sigma": "libraries",
+        "/api/elastic": "libraries",
+        "/api/hunting": "libraries",
+        "/threats": "threats",
+        "/heatmap": "threats",
+        "/mitre": "threats",
+        "/api/threats": "threats",
+        "/api/heatmap": "threats",
+        "/api/mitre/grid": "threats",
+        "/api/mitre/window": "threats",
+        "/simulations": "simulations",
+        "/api/simulations": "simulations",
+        "/settings/docs": "docs",
+        "/settings/changelog": "docs",
     }
 
-    # Baseline templates are the Baselines page's, including one made from a rule library's rules
-    # (/api/baselines/from-rules/); anything that reads or changes a system -- applying a template
-    # to one (from either page) or removing it, mapping rules to its techniques -- is the Systems
-    # page's. Once applied, a system's copy has no link to the template, so the two never overlap.
-    # "*" is one path segment; the most specific match wins.
-    _BASELINE_RESOURCES = {
-        "/api/baselines": "page:baselines",
-        "/api/baselines/*/apply/": "page:systems",
-        "/api/baselines/tactics/*/detections": "page:systems",
-        "/api/baselines/tactics/detections/": "page:systems",
-        "/api/baselines/tactics/*/siem-rules": "page:systems",
-        # Create Baseline on Threat Landscape and the heatmap makes a template.
-        "/api/heatmap/generate-baseline": "page:baselines",
-    }
-    PATH_RESOURCE_MAP.update(_BASELINE_RESOURCES)
+    # Each route of these checks its own group: bulk edit asks Detection rules for what changes rules
+    # and Rule Tuning for what tunes them (app/api/bulk_edit.py).
+    ROUTE_CHECKS = ""
 
     API_WRITE_RESOURCE_MAP = {
-        "/api/dashboard": "page:dashboard",
-        "/api/heatmap": "page:heatmap",
-        "/api/threats": "page:threats",
-        "/api/rules": "page:rules",
-        "/api/rule-monitoring": "page:rules",
-        "/api/rule-tuning": "page:rule_tuning",
-        "/api/promotion": "page:promotion",
-        "/api/sigma": "page:sigma",
-        "/api/elastic": "page:elastic",
-        "/api/inventory": "page:systems",
-        # Known gap / N/A marks on a system's techniques.
-        "/api/blind-spots": "page:systems",
-        "/api/settings": "page:settings",
-        "/api/clients": "page:clients",
-        "/api/management": "page:management",
-        "/api/diagnostics": "page:diagnostics",   # fixes: Support (or a super admin) on that client
-        "/api/simulations": "page:simulations",   # start, end, clean up and clear a simulation
-        "/api/simulation": "page:simulation",     # a player's answers and hints
-        **_BASELINE_RESOURCES,
+        "/api/dashboard": "overview",
+        "/api/inventory": "coverage",
+        "/api/blind-spots": "coverage",
+        "/api/baselines": "coverage",
+        "/api/heatmap/generate-baseline": "coverage",
+        "/api/rules": "rules",
+        "/api/rules/bulk-edit": ROUTE_CHECKS,
+        "/api/rule-monitoring": "rules",
+        # Raising a GitLab issue, and muting and unmuting Rule Monitoring's findings, are tuning (#133).
+        "/api/rule-monitoring/gitlab-": "tuning",
+        "/api/rule-monitoring/mute": "tuning",
+        "/api/rule-monitoring/unmute": "tuning",
+        "/api/promotion": "rules",
+        "/api/rule-tuning": "tuning",
+        "/api/sigma": "libraries",
+        "/api/elastic": "libraries",
+        "/api/threats": "threats",
+        "/api/heatmap": "threats",
+        "/api/simulations": "simulations",    # start, end, clean up and clear a simulation
     }
 
     # A user's own session and account, not the page whose API they sit under: anyone signed in
@@ -1024,6 +1011,18 @@ class AuthMiddleware(BaseHTTPMiddleware):
     # While an admin's reset waits to be changed (User.must_change_password), a session reaches this
     # page and its own settings only (/api/settings/profile/...: the password, name, email, picture).
     PASSWORD_CHANGE_PAGE = _PASSWORD_CHANGE_PAGE
+
+    @staticmethod
+    def carry_token(request: Request, token: str) -> None:
+        """Let the rest of this request see the access token TIDE has just renewed. The new one reaches
+        the browser only with the response; the route's own user (deps.get_current_user) is read from
+        this request's cookies, which still hold the old one, so without this it found no user, and a
+        page treats no user as full access on the default client."""
+        headers = request.scope["headers"]
+        raw = next((v for k, v in headers if k == b"cookie"), b"").decode("latin-1")
+        parts = [p.strip() for p in raw.split(";") if p.strip() and not p.strip().startswith("access_token=")]
+        cookie = "; ".join(parts + [f"access_token={token}"]).encode("latin-1")
+        request.scope["headers"] = [(k, v) for k, v in headers if k != b"cookie"] + [(b"cookie", cookie)]
 
     @staticmethod
     def resource_for(path: str, table: Dict[str, str]) -> Optional[str]:
@@ -1086,9 +1085,23 @@ class AuthMiddleware(BaseHTTPMiddleware):
                 return None
             if user.active_client_id and user.is_admin(user.active_client_id):
                 return None
-            # Page-level read check (sub-paths too: /systems/123 → page:systems)
+            # Page-level read check (sub-paths too: /systems/123 → coverage)
             resource = self.resource_for(path, self.PATH_RESOURCE_MAP)
             if resource and not user.can_read(resource):
+                # On no client yet (a single sign-on user no mapping, and no admin, has put on one):
+                # Home says so; any other client page goes there (#133).
+                from app.services.database import get_database_service
+                if not get_database_service().get_user_client_ids(user.id):
+                    if path == "/":
+                        return None
+                    if is_api and not is_htmx:
+                        return errors.json_response(request, errors.A403, "You aren't a member of a client yet.", 403)
+                    if is_htmx:
+                        from fastapi.responses import Response
+                        resp = Response(content="", status_code=200)
+                        resp.headers["HX-Redirect"] = "/"
+                        return resp
+                    return RedirectResponse(url="/", status_code=302)
                 if is_htmx:
                     from fastapi.responses import Response
                     resp = Response(content="", status_code=200)
@@ -1161,6 +1174,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
                     user = auth_service.get_user_from_token(new_access_token)
                     if user:
                         logger.info(f"Silent refresh successful for {user.username}, continuing to {path}")
+                        self.carry_token(request, new_access_token)
                         perm_resp = _check_page_permission(user)
                         if perm_resp:
                             return perm_resp
@@ -1230,6 +1244,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
                 user = auth_service.get_user_from_token(new_access_token)
                 if user:
                     logger.info(f"Token refresh successful for user: {user.username}")
+                    self.carry_token(request, new_access_token)
                 else:
                     logger.warning("Refreshed token also failed validation")
                     new_tokens = None
@@ -1419,7 +1434,10 @@ def create_app() -> FastAPI:
             if settings.auth_disabled:
                 return auth.get_dev_user()
             if request.cookies.get("session_token"):
-                return auth.get_user_from_session(request.cookies["session_token"])
+                user = auth.get_user_from_session(request.cookies["session_token"])
+                if user:
+                    from app.api.deps import scope_user_to_request_client
+                    return scope_user_to_request_client(request, user)
         except Exception:
             pass
         return None
@@ -2012,6 +2030,7 @@ def create_app() -> FastAPI:
     app.include_router(mitre_api.router)
     app.include_router(diagnostics_api.router)
     app.include_router(dashboard_api.router)
+    app.include_router(dashboard_api.home_router)
     
     # --- HEALTH CHECK ---
     
@@ -2143,9 +2162,25 @@ def create_app() -> FastAPI:
     def home(request: Request, user: CurrentUser, db: DbDep, client_id: OptionalClient):
         """Home: what needs this person on the active client (app/services/home.py); with no client,
         only the page."""
-        from app.services import home as home_lists
+        from app.services import dashboards, home as home_lists
+        # Home is a dashboard: the one they made their own Home on this client, else the client's Home
+        # dashboard (Home's lists, as TIDE lays them out until someone changes it). The page below is
+        # what is left for someone on no client, or whose role opens nothing the Home dashboard shows.
+        try:
+            chosen, own = dashboards.home_for(db, client_id, user.id) if client_id and user else (None, False)
+        except Exception:      # noqa: BLE001 - Home must open: the lists are shown as a plain page
+            logger.exception("Home: could not read the dashboard that is Home on client %s", client_label(client_id))
+            chosen, own = None, False
+        if chosen:
+            from app.api.dashboard import page_context
+            ctx = page_context(db, client_id, user, chosen, editing=False, as_home="own" if own else "client")
+            if own or ctx["items"]:
+                ctx.update({"user": user, "active_page": "home"})
+                return render_template("pages/core/dashboard.html", request, ctx)
         ctx = home_lists.page_context(db, client_id, user)
-        ctx.update({"user": user, "active_page": "home"})
+        # on_client: the active client is one they may open (the page's own active_client follows the
+        # cookie, or the system default, whether or not they are on it).
+        ctx.update({"user": user, "active_page": "home", "on_client": bool(client_id)})
         return render_template("pages/core/home.html", request, ctx)
     
     @app.get("/rules", response_class=HTMLResponse, name="rule_health")
@@ -2333,7 +2368,8 @@ def create_app() -> FastAPI:
                 "validation_options": VALIDATION_STATES,
                 "tuning": tuning_q,
                 "tuning_options": tuning_options,
-                "can_tune": not user or user.can_write("page:rule_tuning"),
+                "can_tune": not user or user.can_write("tuning"),
+                "can_fix": not user or user.can_write("rules"),
                 "validated_from": validated_from_q,
                 "validated_to": validated_to_q,
                 "updated_from": updated_from_q,
@@ -2481,7 +2517,7 @@ def create_app() -> FastAPI:
         if dashboard is None:                       # deleted, or another client's
             return RedirectResponse(url="/dashboard", status_code=302)
         dashboards.remember(db, client_id, user_id, dashboard["id"])
-        editing = request.query_params.get("edit") == "1" and bool(user and user.can_write("page:dashboard"))
+        editing = request.query_params.get("edit") == "1" and bool(user and user.can_write("overview"))
         ctx = page_context(db, client_id, user, dashboard, editing)
         ctx.update({"user": user, "active_page": "dashboard"})
         return render_template("pages/core/dashboard.html", request, ctx)
@@ -3097,17 +3133,16 @@ def create_app() -> FastAPI:
             from app.api.management import _client_connector_rows
             client_connectors, available_connectors = _client_connector_rows(client_id, db)
         except Exception as _exc:
-            logger.warning(f"client_connectors read for client {client_id} failed: {_exc}")
+            logger.warning(f"client_connectors read for client {client_label(client_id)} failed: {_exc}")
             client_connectors, available_connectors = [], []
         # Available users not yet assigned
         all_users = db.get_all_users()
         assigned_user_ids = {u["id"] for u in client_users}
         available_users = [u for u in all_users if u["id"] not in assigned_user_ids]
-        # Roles available for tenant assignment + each assigned user's current role.
+        # Roles available for tenant assignment + each assigned user's roles here and how they sign in.
         all_roles = db.get_all_roles()
-        for u in client_users:
-            roles_in_tenant = db.get_user_roles(u["id"], client_id=client_id)
-            u["_roles"] = roles_in_tenant
+        from app.api.management import _decorate_client_users
+        _decorate_client_users(db, client_id, client_users)
         # Systems and baselines assigned to this client
         from app.inventory_engine import list_systems, list_playbooks, get_system_summaries
         from app.services.tenant_manager import tenant_context_for
@@ -3149,8 +3184,10 @@ def create_app() -> FastAPI:
                     siem_rule_counts_by_pair[f'{sid}|{str(space).lower()}'] = entry
                     siem_rule_counts[str(space)] = entry  # legacy fallback
         except Exception as _exc:
-            logger.warning(f"siem_rule_counts read for client {client_id} failed: {_exc}")
-        from app.api.management import can_switch_to_client, client_data_windows_context, client_gitlab_context
+            logger.warning(f"siem_rule_counts read for client {client_label(client_id)} failed: {_exc}")
+        from app.api.management import (
+            can_switch_to_client, client_data_windows_context, client_gitlab_context, destination_colors_context,
+        )
         return render_template(
             "pages/admin/client_detail.html",
             request,
@@ -3178,6 +3215,7 @@ def create_app() -> FastAPI:
                 "can_switch": can_switch_to_client(user, client_id, db),
                 **client_data_windows_context(client_id, db),
                 **{k: v for k, v in client_gitlab_context(client_id, db).items() if k != "client"},
+                **destination_colors_context(client_siems),
             }
         )
     
@@ -3192,11 +3230,9 @@ def create_app() -> FastAPI:
         if user and not user.is_admin():
             return RedirectResponse(url="/", status_code=302)
         tab = request.query_params.get("tab", "clients")
-        # The Management page now uses collapsible sections; only the
-        # Tenants & Users sub-tabs (clients/users) honour ?tab=. Legacy
-        # values (incl. the retired "permissions" sub-tab, now the
-        # top-level Role Templates section) fall back to the default.
-        if tab not in ("clients", "users"):
+        # Only the Tenants & users tabs honour ?tab=: Clients, Users and, for super admins, Role
+        # defaults (#133). Anything else (the retired "permissions") opens Clients.
+        if tab not in (("clients", "users", "role-defaults") if user and user.is_superadmin else ("clients", "users")):
             tab = "clients"
         return render_template(
             "pages/admin/management.html",
@@ -3212,13 +3248,15 @@ def create_app() -> FastAPI:
     # A rule sync starts from Rule Health (app/api/rules.py); this is its progress tracker.
 
     @app.get("/api/sync/status", response_class=HTMLResponse)
-    def get_sync_status(request: Request, user: CurrentUser, job_id: Optional[str] = None):
+    def get_sync_status(request: Request, user: CurrentUser, job_id: Optional[str] = None, seen: Optional[str] = None):
         """Return one sync job's status as an HTMX partial.
 
         ``job_id`` identifies which sync to watch (from the tracker Rule
         Health's Sync returned) — without it, or if the job is
         unknown (evicted, or from before a restart), this reports idle
-        rather than guessing at someone else's sync.
+        rather than guessing at someone else's sync. Once its rules are up to date (its first stage
+        ended) and the tracker hasn't been told (``seen``), the answer refreshes the rules (refreshRules)
+        and the tracker asks on as ``seen=rules``, so they are refreshed once while the checks go on.
         """
         job = _sync_jobs.get(job_id) if job_id else None
         if job is None:
@@ -3232,16 +3270,17 @@ def create_app() -> FastAPI:
             if job["started_at"]:
                 secs = int(time.time() - job["started_at"])
                 elapsed = f" ({secs}s)"
+            ready = job.get("rules_ready") is not None
             return HTMLResponse(f"""
             <div id="sync-status"
-                 hx-get="/api/sync/status?job_id={job_id}"
+                 hx-get="/api/sync/status?job_id={job_id}{'&seen=rules' if ready else ''}"
                  hx-trigger="every 1s"
                  hx-swap="outerHTML"
                  class="sync-tracker sync-running">
                 <span class="sync-spinner"></span>
                 <span>{message}{elapsed}</span>
             </div>
-            """)
+            """, headers={"HX-Trigger": "refreshRules"} if ready and seen != "rules" else None)
         elif state == "complete":
             # Refreshes the rules and their metrics (refreshRules, syncComplete); the tracker
             # clears itself after 4 s (data-clear-after, actions.js).

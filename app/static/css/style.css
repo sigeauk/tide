@@ -774,9 +774,7 @@ a:hover { color: var(--color-primary); }
 .client-card__section { /* uses default card body spacing */ }
 
 /* Management Hub */
-.mgmt-client-details summary { list-style: none; }
-.mgmt-client-details summary::-webkit-details-marker { display: none; }
-.mgmt-client-checklist { max-height: 200px; overflow-y: auto; }
+.mgmt-client-checklist { max-height: 18rem; overflow-y: auto; }   /* a user's ⋮ › Clients */
 
 .sidebar-nav {
   flex: 1;
@@ -1693,6 +1691,7 @@ a:hover { color: var(--color-primary); }
   box-shadow: var(--shadow-md); padding: 0.75rem;
 }
 .client-siem-color-row { display: flex; align-items: center; gap: 0.35rem; flex-wrap: wrap; margin-top: 0.3rem; }
+.client-siem-color-row--kibana { opacity: 0.45; }   /* Match its colour in Kibana ticked (#132): a pick here is your own instead */
 .client-siem-swatch {
   width: 1.3rem; height: 1.3rem; border-radius: 999px; border: 2px solid transparent; cursor: pointer; padding: 0;
 }
@@ -1734,17 +1733,9 @@ a:hover { color: var(--color-primary); }
   margin-left: auto;
 }
 
-/* A client's Assigned Users (#108): a table as a system's techniques are, a column per role */
-.client-users-table { min-width: 44rem; }
 .host-vuln-table { min-width: 0; }            /* a device page's Wazuh vulnerabilities, in its half of the page */
 .host-vuln-table td { padding: 0.45rem 0.7rem; border-bottom: 1px solid var(--color-border-muted); }   /* under its headings, as a rule row's */
-.client-users-table .rule-row { cursor: default; }
-.client-users-table .rt-title { display: inline; }
-.client-users-table th:nth-child(1) { width: 12rem; }
-.client-users-table .client-users-table__role { width: 6rem; text-align: center; }
-.client-users-table input[type="checkbox"]:disabled { opacity: 0.6; cursor: not-allowed; }
-.client-users-table .client-users-table__more,
-.mapping-table .mgmt-users__more { width: 3rem; overflow: visible; text-align: right; }   /* a user's ⋮ (Settings → Users too) */
+.mapping-table .mgmt-users__more { width: 3rem; overflow: visible; text-align: right; }   /* a user's ⋮ (Settings → Users, a client's Assigned users) */
 
 /* ================================================================
  * HOST CARD GRID  (nested inside a card; uses bg-action layer)
@@ -3440,20 +3431,54 @@ details:not([open]) > summary > .docs-toc__chev { transform: rotate(-90deg); }
  * Cards sit on a twelve-column grid; dash-w-N is a card's width in twelfths.
  * ================================================================ */
 .dash-grid {
+  --dash-track: 0.25rem;
   display: grid;
   grid-template-columns: repeat(12, minmax(0, 1fr));
   gap: 1.5rem;
   align-items: start;
 }
+/* Packed (app.js, "Dashboard layout"): the rows are fine tracks, and each card spans as many as its
+   height and the gap under it take (--dash-span, set by the script from the height the card has). The
+   cards keep their order, across then down, each in the first space it fits, so a short card beside a
+   tall one leaves room under it for the next. Until the script has run, the cards sit in plain rows. */
+.dash-grid.is-packed { grid-auto-rows: var(--dash-track); row-gap: 0; }
+.dash-grid.is-packed > .dash-card { grid-row: span var(--dash-span, 1); }
+/* The card the pointer is on, above its neighbours: a tile's hover tip hangs below its card. */
+.dash-grid > .dash-card:hover, .dash-grid > .dash-card:focus-within { z-index: 2; }
+/* A card is any whole number of the page's twelve columns wide, from two. */
+.dash-w-2 { grid-column: span 2; }
 .dash-w-3 { grid-column: span 3; }
 .dash-w-4 { grid-column: span 4; }
+.dash-w-5 { grid-column: span 5; }
 .dash-w-6 { grid-column: span 6; }
+.dash-w-7 { grid-column: span 7; }
 .dash-w-8 { grid-column: span 8; }
 .dash-w-9 { grid-column: span 9; }
+.dash-w-10 { grid-column: span 10; }
+.dash-w-11 { grid-column: span 11; }
 .dash-w-12 { grid-column: span 12; }
 @media (max-width: 900px) { .dash-grid > .dash-card { grid-column: span 12; } }
 
-.dash-card { min-width: 0; container-type: inline-size; }
+.dash-card { position: relative; min-width: 0; container-type: inline-size; }
+/* A card given a height (--dash-h rows of the grid's --dash-row) keeps it; one that has none is as tall
+   as what it shows. A text block scrolls inside its height. So does a card that lists things (one of
+   Home's lists, Connected Services, Built-in data: data-layout) set to Scroll; set to Fit it shows what
+   fits and counts the rest (app.js, "Dashboard layout"). Any other section's tiles grow to fill it
+   instead, and it is never shorter than they need: a scrolling box would cut off the tip a tile shows
+   on hover, and show a scroll bar whenever one opened. Folded away, one of Home's lists is only its
+   title again. */
+.dash-card--fixed { height: calc(var(--dash-h) * var(--dash-row)); display: flex; flex-direction: column; overflow: hidden; }
+.dash-card--fixed > [data-dash-preview], .dash-card--fixed > .dash-text, .dash-card--fixed > .dash-text-input {
+  flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain;
+}
+.dash-card--fixed[data-type="section"]:not([data-layout]) { height: auto; min-height: calc(var(--dash-h) * var(--dash-row)); overflow: visible; }
+.dash-card--fixed[data-type="section"]:not([data-layout]) > [data-dash-preview] { overflow: visible; }
+.dash-card--fixed[data-layout="fit"] > [data-dash-preview] { overflow: hidden; }
+.dash-card .rm-item[hidden], .dash-card .integration-card[hidden], .home-card__more[hidden] { display: none; }
+.dash-card .metrics-grid > .home-card__more { grid-column: 1 / -1; margin: 0; }
+.dash-card--fixed > .dash-card__head, .dash-card--fixed > .sys-section__head { flex: 0 0 auto; }
+.dash-card--fixed.is-collapsed { height: auto; }
+.dash-grid > .dash-card--list { margin: 0; }
 .dash-grid > .overview-section { margin-bottom: 0; }
 /* A section's tiles share its width: as many to a row as fit, stretched to fill it, so a section
    showing two tiles has no empty columns beside them. */
@@ -3479,24 +3504,54 @@ details:not([open]) > summary > .docs-toc__chev { transform: rotate(-90deg); }
   background: var(--color-bg-action); border: 1px dashed var(--color-primary); border-radius: var(--radius-lg);
   box-shadow: var(--shadow);
 }
-.dash-editbar__text { display: flex; flex-direction: column; gap: 0.2rem; min-width: 0; }
-.dash-editbar__hint { font-size: 0.8rem; color: var(--color-text-muted); }
+/* The name and hint take the room the buttons leave and wrap inside it; the buttons keep the right-hand
+   end of the bar, and only drop below on a window too narrow for both. */
+.dash-editbar__text { display: flex; flex-direction: column; gap: 0.2rem; flex: 1 1 22rem; min-width: 0; }
+.dash-editbar__hint { font-size: 0.8rem; color: var(--color-text-muted); overflow-wrap: anywhere; }
 .dash-editbar__actions, .dash-editbar__form { display: flex; align-items: center; gap: 0.5rem; }
+.dash-editbar__actions { flex: 0 0 auto; margin-left: auto; }
+/* Add's menu is the longest in TIDE: wide enough that no name wraps, and it scrolls on a short window. */
+.dash-add__menu { min-width: 17rem; max-height: 70vh; overflow-y: auto; }
+.dash-add__menu .rh-more__item { white-space: nowrap; }
 .dash-grid.is-editing { min-height: 8rem; }
 .dash-grid.is-editing:empty::before {
   content: "No cards. Use Add to put titles, text or sections on the Dashboard.";
   grid-column: 1 / -1; padding: 2rem; text-align: center; color: var(--color-text-muted);
   border: 1px dashed var(--color-border); border-radius: var(--radius-lg);
 }
-.dash-grid.is-editing > .dash-card { outline: 1px dashed var(--color-border-strong); outline-offset: 4px; }
+/* The editor: cards look as they will when saved, with nothing drawn behind them. A card's outline
+   marks it as something to move or resize, and its corner says what size it will have while it is
+   dragged. The room under the last row is for dragging a corner down. */
+.dash-grid.is-editing { padding-bottom: 6rem; }
+.dash-grid.is-editing > .dash-card { outline: 1px dashed var(--color-border-strong); outline-offset: 2px; }
+.dash-grid.is-editing > .dash-card:hover, .dash-grid.is-editing > .dash-card:focus-within { outline-color: var(--color-primary); }
+.dash-grid.is-editing > .dash-card.is-open { outline: 2px solid var(--color-primary); }
+.dash-grid.is-editing > .dash-card.is-resizing { outline: 2px solid var(--color-primary); z-index: 5; }
 .dash-grid.is-editing > .dash-card--title { padding: 0.25rem; }
 .dash-grid > .dash-card.is-dragging { opacity: 0.45; outline-color: var(--color-primary); }
+/* A section's figures are links on the page; in the editor a click chooses the section instead. */
+.dash-grid.is-editing > [data-type="section"] { cursor: pointer; }
+.dash-grid.is-editing a.metric-card--link { pointer-events: none; }
+body.is-resizing-dash-card { cursor: nwse-resize; user-select: none; }
 
 .dash-tools { display: inline-flex; align-items: center; gap: 0.2rem; flex-shrink: 0; }
 .dash-tools .dash-tools__drag { margin-left: 0; opacity: 1; }
-.dash-tools__sep { width: 1px; height: 1rem; margin: 0 0.25rem; background: var(--color-border); }
-.dash-tools__width { min-width: 2.2rem; text-align: center; font-size: 0.75rem; font-weight: 600; color: var(--color-text-secondary); }
 .dash-tools .rm-x { margin-left: 0.35rem; }
+.dash-tools [data-dash-options][aria-expanded="true"] { color: var(--color-primary); }
+/* The corner that resizes a card, and beside it, while it is used, the size it will have. */
+.dash-resize {
+  position: absolute; right: 0; bottom: 0; z-index: 3; display: grid; place-items: center; width: 1.4rem; height: 1.4rem; padding: 0;
+  border: 0; border-top-left-radius: var(--radius-sm); border-bottom-right-radius: inherit;
+  background: var(--color-bg-action); color: var(--color-text-muted); cursor: nwse-resize; touch-action: none;
+}
+.dash-resize:hover, .dash-resize:focus-visible, .dash-card.is-resizing > .dash-resize { background: var(--color-primary); color: var(--color-bg-base); }
+.dash-resize:focus-visible { outline: 2px solid var(--color-primary); outline-offset: 2px; }
+.dash-resize__size {
+  position: absolute; right: calc(100% + 0.35rem); bottom: 0.15rem; padding: 0.1rem 0.4rem; white-space: nowrap;
+  font-size: 0.7rem; font-weight: 600; color: var(--color-text); background: var(--color-bg-action);
+  border: 1px solid var(--color-border-strong); border-radius: var(--radius-sm); pointer-events: none;
+}
+.dash-resize__size:empty, .dash-card:not(.is-resizing) .dash-resize:not(:focus-visible) .dash-resize__size { display: none; }
 .dash-editbar__name { display: flex; align-items: center; gap: 0.5rem; font-weight: 600; }
 .dash-editbar__name .form-input { width: min(22rem, 60vw); }
 
@@ -3508,7 +3563,36 @@ details:not([open]) > summary > .docs-toc__chev { transform: rotate(-90deg); }
 .dash-picker__menu .rh-more__item { text-decoration: none; }
 .dash-picker__menu .is-current { color: var(--color-primary); font-weight: 600; }
 .dash-picker__item { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.dash-picker__default { font-size: 0.7rem; font-weight: 600; color: var(--color-text-muted); text-transform: uppercase; letter-spacing: 0.04em; }
+/* Default: the client's; Home: the one this person made their Home (they can be the same dashboard). */
+.dash-picker__default, .dash-picker__home { font-size: 0.7rem; font-weight: 600; color: var(--color-text-muted); text-transform: uppercase; letter-spacing: 0.04em; }
+/* One of Home's lists as a card: drawn as Home drew it (a .sys-section, whose body sets its own gap
+   under the title), so the card head's own gap goes. */
+.dash-card--list > .dash-card__head { margin-bottom: 0; }
+.dash-list { min-width: 0; }
+
+/* The editor's options panel: beside the page, which makes room for it, so the section chosen and its
+   figures stay in view while its options change. Built like the side panel, without its backdrop. */
+:root { --dash-options-width: clamp(20rem, 26vw, 30rem); }
+.dash-options {
+  position: fixed; top: 0; right: 0; bottom: 0; z-index: 90; width: var(--dash-options-width); max-width: 100vw;
+  display: flex; flex-direction: column; background: var(--color-bg-surface);
+  border-left: 1px solid var(--color-border); box-shadow: var(--shadow-lg);
+}
+.dash-options[hidden], .dash-settings[hidden] { display: none; }
+.dash-options__head {
+  display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; flex: 0 0 auto;
+  padding: 1rem 1.25rem; border-bottom: 1px solid var(--color-border);
+}
+.dash-options__title { display: flex; align-items: center; gap: 0.5rem; min-width: 0; margin: 0; font-size: 1rem; font-weight: 700; color: var(--color-text); }
+.dash-options__title > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dash-options__body { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 1rem 1.25rem; }
+.dash-options .dash-settings { margin: 0; padding: 0; border: 0; background: none; gap: 1.1rem; }
+.dash-settings__name { display: flex; align-items: center; gap: 0.5rem; }
+body.dash-options-open .main-content { padding-right: calc(var(--dash-options-width) + 2rem); }
+@media (max-width: 900px) {
+  :root { --dash-options-width: min(100vw, 24rem); }
+  body.dash-options-open .main-content { padding-right: 2rem; }
+}
 
 /* A section: its cards open their page, filtered as the section is */
 a.metric-card--link { display: block; color: inherit; text-decoration: none; cursor: pointer; }
@@ -3542,6 +3626,7 @@ a.metric-card--link:focus-visible { outline: 2px solid var(--color-primary); out
 .dash-settings__checks input { margin: 0; accent-color: var(--color-primary); }
 .dash-settings__fields { display: grid; grid-template-columns: repeat(auto-fill, minmax(15rem, 1fr)); gap: 0.6rem 1rem; }
 .dash-field { display: flex; flex-direction: column; gap: 0.3rem; min-width: 0; font-size: 0.75rem; font-weight: 600; color: var(--color-text-secondary); }
+.dash-field[hidden] { display: none; }
 .dash-field .form-input { height: 32px; padding-top: 0.2rem; padding-bottom: 0.2rem; font-size: 0.82rem; font-weight: 400; }
 .dash-field__pair { display: flex; gap: 0.4rem; }
 .dash-field__pair .form-input { flex: 1 1 0; min-width: 0; }
@@ -8439,11 +8524,54 @@ textarea.rmon-md { display: block; width: 100%; height: 14rem; min-height: 6rem;
 .sim-start { display: flex; flex-direction: column; gap: 1rem; }
 .sim-start__row { display: flex; flex-wrap: wrap; gap: 1rem; }
 .sim-start__row .filter-group { min-width: 14rem; flex: 1; }
-.sim-start__set { border: 0; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 0.4rem; }
+/* Each part of the form is a panel of its own, a sub-card as a system's groups are (.sys-group); the
+   scenario beside what to do where two fit (a page's form, not a dialog). */
+.sim-start__pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(20rem, 1fr)); gap: 1rem; }
+.sim-start__set { min-width: 0; margin: 0; padding: 0.75rem 1rem; display: flex; flex-direction: column; gap: 0.5rem;
+                  border: 1px solid var(--color-border); border-radius: var(--radius-md); background: var(--bg-level-2-subcard); }
+.sim-start__set > legend { float: left; width: 100%; padding: 0; margin: 0; }   /* floated: inside the panel, not on its border */
+.sim-start__set > .rm-note { margin: 0; }
+/* The players to tick: a box that scrolls, a line between them */
+.sim-start__list { display: flex; flex-direction: column; max-height: 15rem; overflow-y: auto;
+                   border: 1px solid var(--color-border-muted); border-radius: var(--radius-md); background: var(--color-bg-inset); }
+.sim-start__list > .sim-choice { padding: 0.45rem 0.75rem; border-bottom: 1px solid var(--color-border-muted); }
+.sim-start__list > .sim-choice:last-child { border-bottom: 0; }
+.sim-start__list > .sim-choice:hover { background: var(--color-bg-hover); }
+.sim-start__actions { padding-top: 1rem; border-top: 1px solid var(--color-border-muted); }
 .sim-choice { align-items: flex-start; }
-.sim-table__row { cursor: pointer; }
-.sim-table__row:hover { background: var(--color-bg-hover); }
 .sim-subhead { font-size: 0.95rem; margin: 1.25rem 0 0.5rem; }
+/* A simulation's panel (simulation_detail): its head; its figures, with where its data is beside its
+   actions; then its cards, Scenarios across, Activity beside In TIDE over the Board, Rules across. */
+.sim-run { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; margin-bottom: 1.5rem; }
+.sim-run > * { grid-column: 1 / -1; min-width: 0; margin: 0; }
+.sim-run > .sim-run__half { grid-column: auto; }
+.sim-run > .sim-run__tall { grid-column: 1; grid-row: span 2; }
+.sim-run__top { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 1rem 1.5rem; }
+.sim-run__top > .sim-now { display: contents; }   /* its figures across, its line beside the actions */
+.sim-run__top .metrics-grid { grid-column: 1 / -1; margin: 0; }
+.sim-run__top .sim-now > p { margin: 0; }
+.sim-run__top > .modal-actions { flex-wrap: wrap; }
+/* A simulation's Dashboard: its figures, the scores beside the board, then its questions and rules across. */
+.sim-dash { display: grid; grid-template-columns: minmax(0, 1.7fr) minmax(0, 1fr); gap: 1rem; }
+.sim-dash > * { grid-column: 1 / -1; min-width: 0; margin: 0; }
+.sim-dash > .sim-dash__scores, .sim-dash > .sim-dash__board { grid-column: auto; }
+@media (max-width: 1100px) {
+  .sim-run, .sim-dash, .sim-run__top { grid-template-columns: minmax(0, 1fr); }
+  .sim-run > .sim-run__tall { grid-column: auto; grid-row: auto; }
+  .sim-run__top > .modal-actions { justify-content: flex-start; }
+}
+/* Its tables: as wide as their card, their columns as wide as what they hold, rows lined and lit as a
+   rule row's; only the list's open a simulation. */
+.sim-board, .sim-qtable, .sim-rules { min-width: 0; table-layout: auto; }
+.sim-table { min-width: 40rem; }
+.sim-scenarios .rule-row, .sim-board .rule-row, .sim-qtable .rule-row, .sim-rules .rule-row { cursor: default; }
+.sim-board thead th.text-right, .sim-qtable thead th.text-right { text-align: right; }   /* a figure's heading over it */
+.sim-board th:first-child { width: 2.5rem; }
+.sim-board th:nth-child(n+3) { width: 5rem; }
+.sim-qtable th:nth-child(1) { width: 10rem; }
+.sim-qtable th:nth-child(2), .sim-qtable th:nth-child(4) { width: 7rem; }
+.sim-qtable th:nth-child(5) { width: 9rem; }
+.sim-rules th:last-child { width: 10rem; }
 /* The Simulations Dashboard's scores over time: a colour per player, in name order. The dataviz reference
  * categorical palette, each mode its own steps, checked on TIDE's surfaces (#161b22, #ffffff) for
  * lightness, colour-blind separation and contrast; light mode's weaker contrast is why the chart has a
@@ -8472,27 +8600,39 @@ body.light {
 .sim-chart__line--6 { stroke: var(--sim-series-6); } .sim-chart__dot--6, .sim-legend--6 { fill: var(--sim-series-6); background: var(--sim-series-6); }
 .sim-chart__line--7 { stroke: var(--sim-series-7); } .sim-chart__dot--7, .sim-legend--7 { fill: var(--sim-series-7); background: var(--sim-series-7); }
 .sim-chart__line--8 { stroke: var(--sim-series-8); } .sim-chart__dot--8, .sim-legend--8 { fill: var(--sim-series-8); background: var(--sim-series-8); }
-.sim-in-tide { list-style: none; margin: 0 0 0.5rem; padding: 0; display: flex; flex-direction: column; gap: 0.25rem; }
-.sim-in-tide .text-secondary:first-child { display: inline-block; min-width: 6.5rem; }
-/* A simulation's Scenarios table: each scenario's logs (its replays, a bar for one replaying) and its actions. */
-.sim-scenarios td { vertical-align: top; }
+/* In TIDE: each kind beside its name, in two columns */
+.sim-in-tide { list-style: none; margin: 0 0 0.5rem; padding: 0; display: flex; flex-direction: column; gap: 0.35rem; }
+.sim-in-tide > li { display: grid; grid-template-columns: 7rem minmax(0, 1fr); gap: 1rem; }
+/* A simulation's Scenarios table: each scenario's logs (its replays, a bar for one replaying with Stop at
+   its end) and its actions. */
+.sim-scenarios { min-width: 48rem; }
+.sim-scenarios th:nth-child(1) { width: 22%; }
+.sim-scenarios th:nth-child(2) { width: 24%; }
+.sim-scenarios th.sim-scenarios__actions { width: 11.5rem; }
+.sim-scenarios .rule-row td { white-space: normal; overflow: visible; }
 .sim-scenarios__actions { text-align: right; white-space: nowrap; }
 .sim-row-actions { display: inline-flex; align-items: center; gap: 0.4rem; }
-.sim-logs { display: flex; flex-direction: column; gap: 0.5rem; min-width: 16rem; }
+.sim-logs { display: flex; flex-direction: column; gap: 0.5rem; min-width: 14rem; }
 .sim-replay__line { display: flex; flex-wrap: wrap; align-items: center; gap: 0.25rem 0.6rem; }
-.sim-replay .bulk-progress { margin: 0.35rem 0 0; }
-.sim-activity { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 0.25rem;
-                max-height: 16rem; overflow-y: auto; font-size: var(--fs-sm); }
-.sim-activity .history-time { display: inline-block; min-width: 4.75rem; }
-.sim-answers { border: 1px solid var(--color-border-muted); border-radius: var(--radius-md); padding: 0.5rem 0.75rem; margin-bottom: 0.5rem; }
-.sim-answers > summary { cursor: pointer; color: var(--color-text-secondary); }
-.sim-answer { border-top: 1px solid var(--color-border-muted); padding-top: 0.5rem; margin-top: 0.5rem; }
-/* A question's write-up (#126): its title and Save in Kibana, the question, its answer set apart in TIDE's
-   blue, then each search in a box named for its language, so neither is taken for the other. */
-.sim-answer__head { display: flex; align-items: flex-start; justify-content: space-between; gap: 0.75rem; }
-.sim-answer__title { margin: 0.25rem 0; font-size: var(--fs-base); font-weight: 600; cursor: pointer; }      /* folds the question */
-.sim-answer__question { color: var(--color-text-secondary); }
-.sim-answer__question p { margin: 0 0 0.25rem; }
+.sim-replay__bar { display: flex; align-items: center; gap: 0.75rem; margin-top: 0.35rem; }
+.sim-replay__bar .bulk-progress { flex: 1 1 auto; margin: 0; }
+.sim-replay__line > .btn, .sim-replay__bar > .btn { flex: none; margin-left: auto; }
+/* Activity: a box that scrolls, a line between entries, each one's time in its own column */
+.sim-activity { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; max-height: 18rem; overflow-y: auto;
+                font-size: var(--fs-sm); border: 1px solid var(--color-border-muted); border-radius: var(--radius-md); background: var(--color-bg-inset); }
+.sim-activity > li { display: grid; grid-template-columns: 4.75rem minmax(0, 1fr); gap: 0.75rem; padding: 0.4rem 0.75rem;
+                     border-bottom: 1px solid var(--color-border-muted); }
+.sim-activity > li:last-child { border-bottom: 0; }
+.sim-activity .history-time { font-family: var(--font-mono); font-size: 0.75rem; color: var(--color-text-muted); }
+.sim-activity > li:not(.text-warning) > span:last-child { color: var(--color-text-secondary); }   /* what was done, under who did it */
+.sim-activity__who { font-weight: 600; color: var(--color-text); }
+/* A player's answered question: How to find it, folded */
+.sim-answers { border: 1px solid var(--color-border-muted); border-radius: var(--radius-md); padding: 0.5rem 0.75rem; margin-top: 0.5rem; }
+.sim-answers > summary { display: flex; align-items: center; gap: 0.4rem; cursor: pointer; list-style: none; color: var(--color-text-secondary); }
+.sim-answers > summary::-webkit-details-marker { display: none; }
+/* A question's write-up (#126): its answer set apart in TIDE's blue, then each search in a box named for
+   its language, so neither is taken for the other; on the Answers tab, Save in Kibana beneath. */
+.sim-q > .modal-actions { margin-top: 0.75rem; }
 .sim-answer__answer { display: flex; align-items: baseline; gap: 0.6rem; margin: 0.5rem 0; padding: 0.45rem 0.75rem;
                       border-left: 3px solid var(--color-primary); border-radius: var(--radius-sm);
                       background: color-mix(in srgb, var(--color-primary) 12%, transparent); color: var(--color-primary); }
@@ -8510,15 +8650,38 @@ body.light {
 .sim-answer__writeup code.language-kql::before { content: "KQL"; }
 .sim-answer__writeup code.language-esql::before { content: "ES|QL"; }
 .sim-answer__writeup code.language-eql::before { content: "EQL"; }
-.sim-story { margin-bottom: 1rem; }
-.sim-questions { display: flex; flex-direction: column; gap: 0.75rem; }
-.sim-q { border: 1px solid var(--color-border); border-radius: var(--radius-md); padding: 0.75rem; background: var(--color-bg-surface); }
+/* A player's Simulation page: its parts one under another, the same space between each; nothing for a
+   part with nothing in it yet (the board before there are questions). */
+.sim-play { display: flex; flex-direction: column; gap: 1rem; }
+.sim-play > p { margin: 0; }
+.sim-play > :empty { display: none; }
+.sim-play__board > .sys-section__head { margin-bottom: 0.6rem; }
+/* A scenario, on a player's page and the Answers tab alike (macros/sim_part.html): its card (a sub-card:
+   its title, and for a player its story and the table of its data, as the guide draws one), then its
+   questions, each a card of its own, its number, text and points over its answer. With several
+   scenarios, each folds by its title (a page section's fold: .sys-section, is-collapsed). */
+.sim-parts { display: flex; flex-direction: column; gap: 1.5rem; }
+.sim-card__title { font-size: var(--fs-lg); }
+.sim-card .sys-section__body { margin-top: 0.6rem; }
+.sim-card .rm-note { margin: 0 0 0.6rem; }
+.sim-card .doc-markdown table { display: table; width: 100%; }   /* the card's width, as a reference sheet */
+.sim-card .doc-markdown th { background: var(--bg-level-3-inner); }
+.sim-story > :last-child { margin-bottom: 0; }
+.sim-questions { display: flex; flex-direction: column; gap: 1rem; }
+.sim-q, .sim-play__board { border: 1px solid var(--color-border); border-radius: var(--radius-md); padding: 0.9rem 1rem; background: var(--color-bg-surface); }
 .sim-q--solved { border-color: var(--color-success); }
-.sim-q__text p { display: inline; }
-.sim-q__text { cursor: pointer; }                 /* folds the question */
-.sim-q[open] > .sim-q__text { margin-bottom: 0.5rem; }
+.sim-q__text { display: flex; align-items: flex-start; gap: 0.6rem; cursor: pointer; list-style: none; }   /* folds the question */
+.sim-q__text::-webkit-details-marker { display: none; }
+.sim-q__prompt { flex: 1 1 auto; min-width: 0; }
+.sim-q__prompt p { display: inline; }
+.sim-q__text > .badge { flex: none; }
+.sim-q__chev { display: inline-flex; flex: none; padding-top: 0.1rem; color: var(--color-text-secondary); }
+.sim-q__chev svg { transition: transform var(--transition-fast); }
+details:not([open]) > summary > .sim-q__chev svg { transform: rotate(-90deg); }   /* a question, How to find it */
+.sim-q[open] > .sim-q__text { padding-bottom: 0.6rem; margin-bottom: 0.75rem; border-bottom: 1px solid var(--color-border-muted); }
+.sim-q > .sim-answer__answer:first-of-type { margin-top: 0; }
 .sim-q__hint { color: var(--color-text-secondary); margin: 0.4rem 0 0; }
 .sim-q__score, .sim-q__ok { color: var(--color-success-text); margin: 0.4rem 0 0; }
-.sim-q__form { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-top: 0.5rem; }
+.sim-q__form { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; margin-top: 0.5rem; }
 .sim-q__form .form-input { flex: 1; min-width: 12rem; }
 .sim-board__me td { font-weight: 600; }

@@ -1,13 +1,21 @@
 {#
   Scenarios whose questions were shown since a player's Simulation page was drawn
   (api.simulations.simulation_new_parts), each appended to it out of band and marked new; the board,
-  if the page had none (no question before); and the watcher, now knowing them.
+  if the page had none (no question before); and the watcher, now knowing them. Several scenarios fold
+  by their titles: when the page showed only one, its title is sent again, folding now, without its
+  questions (an answer being typed stays).
   Context: sim, new, parts (all it shows now), board, me, had_board.
 #}
+{% from "macros/sim_part.html" import part_head %}
 {% set s, oob, fresh = sim, true, true %}
+{% set foldable = parts | length > 1 %}
 <div hx-swap-oob="beforeend:#sim-parts-{{ s.id }}">
     {% for part in new %}{% include "partials/simulation_part.html" %}{% endfor %}
 </div>
+{% if foldable and parts | length - new | length == 1 %}
+{% set new_ids = new | map(attribute='scenario.id') | list %}
+{% for part in parts if part.scenario.id not in new_ids %}{{ part_head(s, part, true, oob=true) }}{% endfor %}
+{% endif %}
 {% if not had_board and new | selectattr('questions') | list %}
 <div id="sim-noq-{{ s.id }}" hx-swap-oob="delete"></div>
 <div id="sim-board-wrap-{{ s.id }}" hx-swap-oob="true">{% include "partials/simulation_player_board.html" %}</div>

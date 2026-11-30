@@ -18,6 +18,8 @@ import re
 from threading import Lock
 from typing import Dict, List, Optional
 
+from app.log import client_label
+
 logger = logging.getLogger(__name__)
 
 # ── Context variable for tenant routing ──────────────────────────────
@@ -113,15 +115,15 @@ def resolve_tenant_db_path(client_id: str, data_dir: str) -> Optional[str]:
                 except Exception as _exc:
                     logger.warning(
                         "Tenant DB resolve: failed to backfill clients.db_filename "
-                        "for %s: %s",
-                        client_id,
+                        "for client %s: %s",
+                        client_label(client_id),
                         _exc,
                     )
             return full_path
     except Exception as exc:
         logger.warning(
-            "Tenant DB resolve fallback failed for %s: %s",
-            client_id,
+            "Tenant DB resolve fallback failed for client %s: %s",
+            client_label(client_id),
             exc,
         )
 
@@ -166,7 +168,7 @@ def refresh_tenant_cache(data_dir: str, shared_db_path: str):
                     _tenant_db_cache[client_id] = db_filename
                 else:
                     logger.warning(
-                        f"Tenant DB file missing for client {client_id}: {full_path}"
+                        f"Tenant DB file missing for client {client_label(client_id)}: {full_path}"
                     )
 
         logger.info(f"Tenant DB cache refreshed: {len(_tenant_db_cache)} tenant(s)")
@@ -326,7 +328,7 @@ def create_tenant_db(
     except Exception as e:
         logger.warning(f"Default baselines not seeded for {db_filename}: {e}")
 
-    logger.info(f"Created tenant DB: {db_filename} for client {client_id}")
+    logger.info(f"Created tenant DB: {db_filename} for client {client_label(client_id)}")
     return db_filename
 
 
@@ -432,6 +434,9 @@ def _create_tenant_schema(conn):
             PRIMARY KEY (rule_id, siem_id, space)
         )
     """)
+    # What TIDE works out about each rule, and its score detail (app.services.rule_facts).
+    from app.services import rule_facts
+    rule_facts.ensure_columns(conn)
 
     # ── Baselines / Playbooks ──
     conn.execute("""
@@ -870,7 +875,7 @@ def sync_shared_data(
                     finally:
                         shared_conn.execute(f"DETACH {tenant_alias}")
                 except Exception as e:
-                    logger.error(f"Sync shared data failed for tenant {cid}: {e}")
+                    logger.error(f"Sync shared data failed for client {client_label(cid)}: {e}")
     except Exception as e:
         logger.error(f"Sync shared data failed: {e}")
 
@@ -1014,11 +1019,11 @@ def rekey_all_tenant_rule_identities() -> dict:
                     "Rule identity re-key for client %s: merged %d duplicate group(s) "
                     "(%d row(s) removed), re-keyed %d rule row(s) (%d already correct, "
                     "%d collision(s) deferred, %d with no portable id).",
-                    client_id, merged_groups, deleted_rows, rekey_result["rekeyed"],
+                    client_label(client_id), merged_groups, deleted_rows, rekey_result["rekeyed"],
                     rekey_result["unchanged"], rekey_result["skipped_collisions"],
                     rekey_result["skipped_no_portable_id"],
                 )
         except Exception as exc:
-            logger.warning("Rule identity re-key skipped for client %s: %r", client_id, exc)
+            logger.warning("Rule identity re-key skipped for client %s: %r", client_label(client_id), exc)
             summary[client_id] = {"error": str(exc)}
     return summary

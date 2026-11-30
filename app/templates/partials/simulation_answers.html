@@ -1,42 +1,50 @@
 {#
   The Simulations page's Answers tab, for one simulation (api.simulations.simulation_answers): each of
   its scenarios' questions with the answer, the searches that find it in the simulation's own data, and
-  the notes on its rules (With TIDE), which players never see. Each scenario and each question folds,
-  as it was left (the page's store, by scenario and question, so the same in every simulation of it).
-  can_save: Save in Kibana saves a question's KQL and ES|QL searches in the simulation's space, for
-  Discover (#126). While the simulation sets up, the tab asks for itself again, so Save in Kibana shows
-  once it can save.
+  the notes on its rules (With TIDE), which players never see. Laid out as a player's Simulation page
+  is: each scenario a card with its title, number of questions and story (``stories``, as its players
+  read it; macros/sim_part.html part_card, folding where there are several, remembered for that
+  simulation), then each question a card of its own, its number,
+  text and points over its answer (folding, remembered by scenario and question, so the same in every
+  simulation of it); the page's store. can_save: Save in Kibana saves a question's KQL and ES|QL
+  searches in the simulation's space, for Discover (#126). While the simulation sets up, the tab asks
+  for itself again, so Save in Kibana shows once it can save.
 #}
 {% from "components/window_ui.html" import section_head %}
 {% from "macros/icons.html" import icon_text %}
 {% from "macros/sim_answer.html" import answer_body %}
+{% from "macros/sim_part.html" import part_card, question_head %}
 <section class="card card-padded card-mb sys-section" data-fold="answers" aria-label="Questions and answers"
          {%- if sim.state == 'setting_up' %} hx-get="/api/simulations/{{ sim.id }}/answers" hx-trigger="every 10s" hx-target="#sim-answers" hx-swap="innerHTML"{% endif %}>
     {{ section_head('Questions and answers', 'book-open') }}
     <div class="sys-section__body">
+        {% set foldable = questions | length > 1 %}
+        <div class="sim-parts" data-fold-store="tide.simulationsFolds">
         {% for sc, items in questions %}
-        <details class="sim-answers" data-fold="answers-{{ sc.id }}">
-            <summary>{{ sc.label }}: {{ items | length }} questions</summary>
-            {% for q, parts, searches in items %}
-            {% set slot = 'sim-saved-' ~ sc.id ~ '-' ~ q.n %}
-            <details class="sim-answer" data-fold="answer-{{ sc.id }}-{{ q.n }}" open>
-                <summary class="sim-answer__title">{{ parts.title or (q.n ~ '.') }}</summary>
-                <div class="sim-answer__head">
-                    <div class="sim-answer__question">{{ q.text | md }}</div>
+        <div class="sim-part sys-section" data-fold="answers-{{ sim.id }}-{{ sc.id }}">
+            {{ part_card(sim, {'scenario': sc, 'questions': items}, foldable, (stories or {}).get(sc.id, '')) }}
+            <div class="sys-section__body sim-questions">
+                {% for q, parts, searches in items %}
+                {% set slot = 'sim-saved-' ~ sc.id ~ '-' ~ q.n %}
+                <details class="sim-q" data-fold="answer-{{ sc.id }}-{{ q.n }}" open>
+                    {{ question_head(q) }}
+                    {{ answer_body(parts) }}
                     {% if can_save and searches %}
-                    <button name="Save In Kibana" type="button" class="btn btn-secondary btn-sm"
-                            hx-post="/api/simulations/{{ sim.id }}/saved-searches" hx-vals='{{ {"scenario": sc.id, "n": q.n} | tojson }}'
-                            hx-target="#{{ slot }}" hx-swap="innerHTML" hx-disabled-elt="this"
-                            title="Save its {{ 'search' if searches == 1 else searches ~ ' searches' }} in the simulation's space in Kibana, to open in Discover">{{ icon_text('save', 'Save in Kibana', '13') }}</button>
+                    <div class="modal-actions">
+                        <button name="Save In Kibana" type="button" class="btn btn-secondary btn-sm"
+                                hx-post="/api/simulations/{{ sim.id }}/saved-searches" hx-vals='{{ {"scenario": sc.id, "n": q.n} | tojson }}'
+                                hx-target="#{{ slot }}" hx-swap="innerHTML" hx-disabled-elt="this"
+                                title="Save its {{ 'search' if searches == 1 else searches ~ ' searches' }} in the simulation's space in Kibana, to open in Discover">{{ icon_text('save', 'Save in Kibana', '13') }}</button>
+                    </div>
                     {% endif %}
-                </div>
-                {{ answer_body(parts) }}
-                <div id="{{ slot }}" aria-live="polite"></div>
-            </details>
-            {% endfor %}
-        </details>
+                    <div id="{{ slot }}" aria-live="polite"></div>
+                </details>
+                {% endfor %}
+            </div>
+        </div>
         {% else %}
         <p class="rm-empty">Its scenarios have no questions.</p>
         {% endfor %}
+        </div>
     </div>
 </section>

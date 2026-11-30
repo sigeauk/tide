@@ -10,7 +10,7 @@ import jwt
 import time
 from jwt import PyJWKClient
 from datetime import datetime
-from typing import Optional, Union, Dict, List
+from typing import Optional, Union, Dict, List, Tuple
 from urllib.parse import urlencode
 from functools import lru_cache
 from itsdangerous import URLSafeTimedSerializer
@@ -220,51 +220,18 @@ class AuthService:
             logger.error(f"Token validation error: {type(e).__name__}: {e}")
             return None
     
-    # --- Keycloak group/role -> TIDE role mapping ---
-
-    _KC_ROLE_PRIORITY = ("ADMIN", "ENGINEER", "ANALYST")
-
-    def _map_kc_token_to_role(self, token_data: "TokenData") -> tuple:
-        """Inspect token claims and return (kc_role, is_superadmin).
-
-        Pulls from both `groups` (e.g. `/admins`, `engineer`) and `realm_access.roles`.
-        Highest-priority role wins (ADMIN > ENGINEER > ANALYST). When nothing
-        matches we return ANALYST so first-time SSO users still land somewhere.
-        """
-        if token_data is None:
-            return "ANALYST", False
-        names = set()
-        for g in (token_data.groups or []):
-            # Keycloak groups are usually returned as paths like '/admins'
-            for part in str(g).strip("/").split("/"):
-                if part:
-                    names.add(part.upper())
-        for r in token_data.roles or []:
-            names.add(str(r).upper())
-        is_super = "SUPERADMIN" in names
-        # Look for any singular/plural variant of the three TIDE roles.
-        match_table = {
-            "ADMIN": {"ADMIN", "ADMINS"},
-            "ENGINEER": {"ENGINEER", "ENGINEERS"},
-            "ANALYST": {"ANALYST", "ANALYSTS"},
-        }
-        for canonical in self._KC_ROLE_PRIORITY:
-            if names & match_table[canonical]:
-                return canonical, is_super
-        return "ANALYST", is_super
-
     def get_user_from_token(self, token: str, login: bool = False) -> Optional[User]:
         """Validate Keycloak JWT and return User model with JIT provisioning.
 
-        Keycloak's groups seed a new account's role and super-admin flag; after that TIDE owns
-        both. ``login`` marks an actual sign-in (the OIDC callback), the only time it records
-        ``last_login``; an ordinary request writes nothing."""
+        ``login`` marks an actual sign-in (the OIDC callback), the only time it records ``last_login``
+        and what Keycloak's Role mapping gives (app.services.keycloak_roles: a new account's start, the
+        starting role); an ordinary request writes nothing."""
         token_data = self.validate_token(token)
         if not token_data:
             return None
-        kc_role, is_super = self._map_kc_token_to_role(token_data)
         # JIT provision: sync the Keycloak user into the local DB
         try:
+            from app.services import keycloak_roles
             from app.services.database import get_database_service
             db = get_database_service()
             db_user = db.jit_provision_keycloak_user(
@@ -272,24 +239,22 @@ class AuthService:
                 username=token_data.preferred_username or token_data.sub,
                 email=token_data.email,
                 full_name=token_data.name,
-                kc_role=kc_role,
-                is_superadmin=is_super,
                 login=login,
             )
             if db_user and not db_user.get("is_active", True):
                 logger.warning(f"Keycloak user {token_data.preferred_username} is deactivated in TIDE")
                 return None
+            if db_user and (login or db_user.get("_new")):
+                keycloak_roles.signed_in(db, db_user, token_data)
             client_role_map = db.get_user_role_map(db_user["id"]) if db_user else {}
             db_roles = db.get_user_roles(db_user["id"]) if db_user else []
             user = User.from_token(token_data, db_user=db_user, db_roles=db_roles,
                                     client_roles=client_role_map)
-            if db_user:
-                user.permissions = db.get_user_permissions(db_user["id"])
             return user
         except Exception as e:
             logger.warning(f"JIT provisioning failed, falling back to token-only user: {e}")
             return User.from_token(token_data)
-    
+
     def token_expires_soon(self, token: str, threshold_seconds: int = 60) -> bool:
         """
         Check if token expires within threshold_seconds.
@@ -336,16 +301,16 @@ class AuthService:
 
         return clients
 
-    def _authenticate_via_keycloak(self, username: str, password: str) -> Optional[dict]:
-        """Authenticate credentials against Keycloak using a password-grant capable client.
-        Returns the token payload on success, None on failure.
-
-        Keycloak not answering isn't an error: only a person TIDE holds no password for yet needs it
-        (authenticate_local checks a kept password first), so it is logged as a warning with its code
-        (A503, A504, A495), and the sign-in form says only that the sign-in failed."""
+    def _authenticate_via_keycloak(self, username: str, password: str) -> Tuple[Optional[dict], bool]:
+        """Check a person's username and password with Keycloak, through a client that may use the
+        password grant. Returns (the token payload, False) when Keycloak signs them in, (None, True)
+        when it refuses them (a wrong password, or an account it disabled: ``invalid_grant``), and
+        (None, False) when it couldn't be asked: no answer (A503, A504, A495), an error of its own, or
+        no client TIDE may check passwords with. Only that last lets authenticate_local fall back on
+        the password TIDE kept from an earlier Keycloak sign-in; it is logged as a warning with its code."""
         kc = self.keycloak
         try:
-            with httpx.Client(verify=kc.ssl_context(), timeout=10.0) as client:
+            with httpx.Client(verify=kc.ssl_context(), timeout=httpx.Timeout(10.0, connect=3.0)) as client:
                 for client_cfg in self._password_grant_clients():
                     data = {
                         "grant_type": "password",
@@ -364,7 +329,7 @@ class AuthService:
                             username,
                             client_cfg["client_id"],
                         )
-                        return response.json()
+                        return response.json(), False
 
                     error = ""
                     error_description = response.text
@@ -383,21 +348,23 @@ class AuthService:
                         error_description,
                     )
 
+                    if error == "invalid_grant":        # Keycloak's answer about the person: no
+                        return None, True
                     if response.status_code == 400 and error == "unauthorized_client":
                         continue
                     if error == "invalid_client":       # TIDE's settings, not the person's password
                         logger.error("Keycloak refused TIDE's client '%s'", client_cfg["client_id"],
                                      extra={"code": errors.A460})
-
                     break
         except httpx.HTTPError as e:
             failure = errors.connection_failure("A", "Keycloak", e)
             logger.warning(f"Keycloak didn't answer a password sign-in for '{username}': {failure.why}; "
-                           "anyone TIDE holds a password for still signs in", extra={"code": failure.code})
+                           "a person who signed in with Keycloak before signs in with the password TIDE kept",
+                           extra={"code": failure.code})
         except Exception as e:
             logger.error(f"Keycloak password grant auth error for '{username}': {e}", exc_info=True)
 
-        return None
+        return None, False
 
     def _token_data_from_password_grant(self, tokens: dict) -> Optional[TokenData]:
         """Extract user claims from a successful password grant response.
@@ -426,10 +393,15 @@ class AuthService:
             return None
 
     def authenticate_local(self, username: str, password: str) -> Union[User, str, None]:
-        """Authenticate a local user against bcrypt password hash in DB.
-        Falls back to Keycloak ROPC for SSO-provisioned users.
-        Returns User on success, None on failure."""
-        from app.services.database import get_database_service
+        """Sign someone in through TIDE's own form. Returns User on success, None on failure.
+
+        - A TIDE account: its bcrypt password hash.
+        - A single sign-on account, or a username TIDE doesn't know yet: Keycloak first, through the
+          password grant (#133), so a password changed there and an account it disabled count. Signed in, TIDE keeps the password's hash. Only when Keycloak can't be
+          asked does that kept password sign them in, keeping the roles of their last Keycloak
+          sign-in; when Keycloak refuses a password TIDE kept, TIDE forgets it.
+        """
+        from app.services.database import SSO_PROVIDERS, get_database_service
         db = get_database_service()
         db_user = db.get_user_by_username(username)
         if db_user and not db_user.get("is_active", True):
@@ -438,88 +410,72 @@ class AuthService:
 
         provider = (db_user.get("auth_provider") or "local").lower() if db_user else ""
         stored_hash = db_user.get("password_hash") if db_user else None
-        # Any account with a local hash can always use local credential validation,
-        # regardless of whether it was originally provisioned by SSO.
-        if stored_hash:
-            if not bcrypt.checkpw(password.encode(), stored_hash.encode()):
+
+        def kept_password_matches() -> bool:
+            return bool(stored_hash) and bcrypt.checkpw(password.encode(), stored_hash.encode())
+
+        def signed_in(row: dict, how: str) -> User:
+            db.update_user(row["id"], last_login=datetime.now())
+            db_roles = db.get_user_roles(row["id"])
+            logger.info(f"Local login successful for '{username}' (provider={provider or 'keycloak'}, {how}) with roles {db_roles}")
+            return User.from_db(row, db_roles, client_roles=db.get_user_role_map(row["id"]))
+
+        if db_user and provider not in SSO_PROVIDERS:
+            # A TIDE account: its own password.
+            if not kept_password_matches():
                 logger.warning(f"Local login failed: bad password for '{username}'")
                 return None
-            db.update_user(db_user["id"], last_login=datetime.now())
-            db_roles = db.get_user_roles(db_user["id"])
-            client_role_map = db.get_user_role_map(db_user["id"])
-            logger.info(f"Local login successful for '{username}' (provider={provider}) with roles {db_roles}")
-            user = User.from_db(db_user, db_roles, client_roles=client_role_map)
-            user.permissions = db.get_user_permissions(db_user["id"])
-            return user
+            return signed_in(db_user, "TIDE password")
 
-        # No local hash available: SSO-capable accounts can try Keycloak password grant fallback.
-        can_try_sso = False
-        if db_user:
-            can_try_sso = provider in {"keycloak", "hybrid"} and bool(db_user.get("keycloak_id"))
-        else:
-            # Allow local-form login for SSO users that only exist in Keycloak; the DB row will be JIT-created.
-            can_try_sso = True
+        tokens, refused = self._authenticate_via_keycloak(username, password)
+        if tokens:
+            from app.services import keycloak_roles
+            token_data = self._token_data_from_password_grant(tokens)
+            if not db_user:
+                if not token_data:
+                    return None
+                db_user = db.jit_provision_keycloak_user(
+                    keycloak_id=token_data.sub,
+                    username=token_data.preferred_username or username,
+                    email=token_data.email,
+                    full_name=token_data.name,
+                )
+            elif token_data is not None:
+                # Existing SSO user: refresh the profile (last_login is written below).
+                db.jit_provision_keycloak_user(
+                    keycloak_id=db_user.get("keycloak_id") or token_data.sub,
+                    username=db_user.get("username") or username,
+                    email=db_user.get("email") or token_data.email,
+                    full_name=db_user.get("full_name") or token_data.name,
+                )
+            if token_data is not None:
+                # A sign-in through Keycloak: its Role mapping gives a new account its start.
+                keycloak_roles.signed_in(db, db_user, token_data)
+            # Keep the password's hash (or bring it up to date, after a change in Keycloak), for a
+            # sign-in while Keycloak can't be asked.
+            try:
+                if not kept_password_matches():
+                    db.update_user(db_user["id"], password_hash=bcrypt.hashpw(password.encode(), bcrypt.gensalt()).decode())
+                    logger.info("Kept the password of SSO user '%s' for when Keycloak can't be asked", username)
+            except Exception as exc:
+                logger.warning("Could not keep the password of SSO user '%s': %s", username, exc)
+            return signed_in(db_user, "Keycloak")
 
-        if can_try_sso:
-            tokens = self._authenticate_via_keycloak(username, password)
-            if tokens:
-                token_data = self._token_data_from_password_grant(tokens)
-                kc_role, is_super = self._map_kc_token_to_role(token_data) if token_data else ("ANALYST", False)
-                if not db_user:
-                    if not token_data:
-                        return None
-                    db_user = db.jit_provision_keycloak_user(
-                        keycloak_id=token_data.sub,
-                        username=token_data.preferred_username or username,
-                        email=token_data.email,
-                        full_name=token_data.name,
-                        kc_role=kc_role,
-                        is_superadmin=is_super,
-                    )
-                else:
-                    # Existing SSO/hybrid user — refresh the profile only. TIDE owns its
-                    # per-client roles and super-admin flag (last_login is written below).
-                    if token_data is not None:
-                        db.jit_provision_keycloak_user(
-                            keycloak_id=db_user.get("keycloak_id") or token_data.sub,
-                            username=db_user.get("username") or username,
-                            email=db_user.get("email") or token_data.email,
-                            full_name=db_user.get("full_name") or token_data.name,
-                        )
-
-                # Offline-fallback backfill: now that we know the password is
-                # genuine (Keycloak just told us so) cache a bcrypt hash on the
-                # local row. Future logins succeed without needing Keycloak,
-                # which is the behaviour the operator expects after first SSO.
-                try:
-                    if not db_user.get("password_hash"):
-                        new_hash = bcrypt.hashpw(
-                            password.encode(), bcrypt.gensalt()
-                        ).decode()
-                        db.update_user(db_user["id"], password_hash=new_hash)
-                        logger.info(
-                            "Stored offline-fallback bcrypt hash for SSO user '%s'",
-                            username,
-                        )
-                except Exception as exc:
-                    logger.warning(
-                        "Could not store offline-fallback hash for '%s': %s",
-                        username, exc,
-                    )
-
-                db.update_user(db_user["id"], last_login=datetime.now())
-                db_roles = db.get_user_roles(db_user["id"])
-                client_role_map = db.get_user_role_map(db_user["id"])
-                logger.info(f"SSO user '{username}' authenticated via Keycloak password grant")
-                user = User.from_db(db_user, db_roles, client_roles=client_role_map)
-                user.permissions = db.get_user_permissions(db_user["id"])
-                return user
-
-        if not db_user:
-            logger.warning(f"Local login failed: unknown user '{username}'")
+        if refused:
+            if kept_password_matches():
+                # Keycloak no longer takes the password TIDE kept (changed there, or the account disabled).
+                db.update_user(db_user["id"], password_hash=None)
+                logger.warning(f"Keycloak refused the password TIDE kept for '{username}': TIDE no longer keeps it")
+            logger.warning(f"Local login failed: Keycloak refused '{username}'")
             return None
 
-        logger.warning(f"Local login failed: user '{username}' has no local password hash")
+        # Keycloak couldn't be asked: the password kept from their last Keycloak sign-in, if any.
+        if db_user and kept_password_matches():
+            return signed_in(db_user, "kept password, Keycloak not answering")
+        if not db_user:
+            logger.warning(f"Local login failed: unknown user '{username}'")
+        else:
+            logger.warning(f"Local login failed: Keycloak couldn't be asked and '{username}' has no matching kept password")
         return None
 
     def create_session_token(self, user_id: str) -> str:
@@ -569,8 +525,8 @@ class AuthService:
                 return None
         db_roles = db.get_user_roles(db_user["id"])
         client_role_map = db.get_user_role_map(db_user["id"])
+        # Its permissions are its active client's, set per request (deps.scope_user_to_request_client).
         user = User.from_db(db_user, db_roles, client_roles=client_role_map)
-        user.permissions = db.get_user_permissions(db_user["id"])
         user.must_change_password = User.password_change_due(db_user)
         return user
 

@@ -21,12 +21,10 @@
     <span class="form-hint">Leave off for a self-signed certificate. When on, the certificate must come from a public CA or from a CA certificate installed in the container.</span>
 </div>
 {% endmacro %}
-{# ------------------------------------------------------------------ #}
-{# Tenants & users \u2014 two sub-tabs (Clients / Users). The legacy        #}
-{# "permissions" tab now lives in its own top-level "Role Templates"  #}
-{# section below; legacy ?tab=permissions falls back to Clients.      #}
-{# ------------------------------------------------------------------ #}
-{% set tu_tab = active_tab if active_tab in ('clients', 'users') else 'clients' %}
+{# Tenants & users: Clients, Users and, for super admins, Role defaults (what a new client's Role
+   Templates start as, #133). A client's own Role Templates are on its page, under Users. #}
+{% set tu_tabs = ('clients', 'users', 'role-defaults') if user and user.is_superadmin else ('clients', 'users') %}
+{% set tu_tab = active_tab if active_tab in tu_tabs else 'clients' %}
 <details data-fold="tenants" class="mgmt-section" open>
     <summary class="mgmt-section__summary">
         {{ icon('users', '18') }}
@@ -45,6 +43,13 @@
                     data-click="mgmt.tab" data-tab="users">
                 {{ icon('user', '16') }} Users
             </button>
+            {% if 'role-defaults' in tu_tabs %}
+            <button name="Role Defaults" class="settings-tab {% if tu_tab == 'role-defaults' %}active{% endif %}"
+                    hx-get="/api/management/tab/role-defaults" hx-target="#management-content" hx-swap="innerHTML"
+                    data-click="mgmt.tab" data-tab="role-defaults">
+                {{ icon('lock', '16') }} Role defaults
+            </button>
+            {% endif %}
         </div>
         <div name="Open Tab" class="settings-panel active" id="management-content"
              hx-get="/api/management/tab/{{ tu_tab }}"

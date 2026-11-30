@@ -1,9 +1,15 @@
 {#
-  The board on a player's Simulation page: asked for again every 15 s (5 s while it sets up, until the
-  answers open, which draws the page again) and when an answer scores (boardChanged).
+  The board on a player's Simulation page, a card as its questions are, titled as its scenarios are
+  (.sim-card__title): asked for again every 15 s (5 s while it sets up, until the answers open, which
+  draws the page again) and when an answer scores (boardChanged).
 #}
-<h3 class="sim-subhead">Board</h3>
-<div id="sim-board-{{ s.id }}" hx-get="/api/simulation/{{ s.id }}/board{% if s.state == 'setting_up' %}?setting_up=1{% endif %}"
-     hx-trigger="every {{ '5s' if s.state == 'setting_up' else '15s' }}, boardChanged from:body" hx-swap="innerHTML">
-    {% include "partials/simulation_board.html" %}
+{% from "macros/icons.html" import icon %}
+<div class="sim-play__board">
+    <div class="sys-section__head">
+        <h3 class="sys-section__title sim-card__title">{{ icon('users', '16') }} Board</h3>
+    </div>
+    <div id="sim-board-{{ s.id }}" hx-get="/api/simulation/{{ s.id }}/board{% if s.state == 'setting_up' %}?setting_up=1{% endif %}"
+         hx-trigger="every {{ '5s' if s.state == 'setting_up' else '15s' }}, boardChanged from:body" hx-swap="innerHTML">
+        {% include "partials/simulation_board.html" %}
+    </div>
 </div>

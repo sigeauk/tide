@@ -12,6 +12,8 @@ from typing import Any, Dict, List, Tuple
 
 from app.services.database import SUPPORT_ROLE
 
+from app.log import client_label
+
 logger = logging.getLogger(__name__)
 
 ACTIONS = {
@@ -85,5 +87,5 @@ def change(db, actor, action: str, username: str, client_id: str = "") -> Tuple[
     audit_log("support_grant" if granting else "support_revoke", actor_id=actor.id, actor_username=actor.username,
               target_id=target["id"], target_username=name, client=client_id, added_to_client=bool(added))
     logger.warning("Support %s %s on client %s by %s", "granted to" if granting else "revoked from",
-                   name, client_id, actor.username)
+                   name, client_label(client_id), actor.username)
     return True, f"Support on {client['name']} {'granted to' if granting else 'revoked from'} {name}{added}."

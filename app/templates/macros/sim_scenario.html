@@ -5,7 +5,8 @@
   ``parts_given`` tells the route they were offered); the noise level and speed of its replay; and, where
   a replay is under way (``when``), whether it starts now or after. Replay again asks only for the noise
   level, speed and when (``logs_only``). ``form`` keeps what was chosen when a request was refused.
-  ``prefix`` keeps the ids apart, as a dialog opens over the start form.
+  ``prefix`` keeps the ids apart, as a dialog opens over the start form. Each is a panel of its own
+  (.sim-start__set), the scenario beside what to do where there is room.
 #}
 {% set PARTS = (('logs', 'Replay its logs'), ('rules', "Make its rules in the simulation's space"),
                 ('tide', 'Set it up in TIDE: its baseline, systems and threat actor'),
@@ -16,13 +17,14 @@
 {% set picked = f.get('scenario') or (choices[0].id if choices else '') %}
 {% set ticked = f.get('parts') if f.get('parts') is not none else ['logs', 'rules', 'tide', 'questions'] %}
 {% if not logs_only %}
+<div class="sim-start__pair">
 <fieldset class="sim-start__set">
     <legend class="form-label">Scenario</legend>
     {% for sc in choices %}
     <label class="role-checkbox sim-choice">
         <input type="radio" name="scenario" value="{{ sc.id }}"{% if sc.id == picked %} checked{% endif %}>
         <span>{{ sc.label }}
-            <span class="text-secondary text-sm">{{ sc.questions }} questions, {{ sc.rules }} rules{% for lv, n in sc.events.items() if n %}, {{ '{:,}'.format(n) }} events {{ lv }}{% endfor %}</span>
+            <span class="block text-secondary text-sm">{{ sc.questions }} questions, {{ sc.rules }} rules{% for lv, n in sc.events.items() if n %}, {{ '{:,}'.format(n) }} events {{ lv }}{% endfor %}</span>
         </span>
     </label>
     {% endfor %}
@@ -36,24 +38,28 @@
     </label>
     {% endfor %}
 </fieldset>
-{% endif %}
-<div class="sim-start__row">
-    <div class="filter-group">
-        <label class="form-label" for="{{ prefix }}-noise">Noise</label>
-        <select id="{{ prefix }}-noise" name="noise" class="form-input">
-            {% for value, label in (('quiet', 'Quiet: the attack window'), ('normal', 'Normal: with its routine events'),
-                                    ('busy', "Busy: and the half hour either side, with the same network's traffic from earlier that day")) %}
-            <option value="{{ value }}"{% if value == (f.get('noise') or 'normal') %} selected{% endif %}>{{ label }}</option>
-            {% endfor %}
-        </select>
-    </div>
-    <div class="filter-group">
-        <label class="form-label" for="{{ prefix }}-speed">Speed</label>
-        <input id="{{ prefix }}-speed" name="speed" type="number" class="form-input" value="{{ f.get('speed') if f.get('speed') not in (none, '') else 10 }}"
-               min="0" max="1000" step="any"
-               title="Times faster than it happened: 10 replays an hour in six minutes; 0 is as fast as the SIEM allows">
-    </div>
 </div>
+{% endif %}
+<fieldset class="sim-start__set">
+    <legend class="form-label">Replay</legend>
+    <div class="sim-start__row">
+        <div class="filter-group">
+            <label class="form-label" for="{{ prefix }}-noise">Noise</label>
+            <select id="{{ prefix }}-noise" name="noise" class="form-input">
+                {% for value, label in (('quiet', 'Quiet: the attack window'), ('normal', 'Normal: with its routine events'),
+                                        ('busy', "Busy: and the half hour either side, with the same network's traffic from earlier that day")) %}
+                <option value="{{ value }}"{% if value == (f.get('noise') or 'normal') %} selected{% endif %}>{{ label }}</option>
+                {% endfor %}
+            </select>
+        </div>
+        <div class="filter-group">
+            <label class="form-label" for="{{ prefix }}-speed">Speed</label>
+            <input id="{{ prefix }}-speed" name="speed" type="number" class="form-input" value="{{ f.get('speed') if f.get('speed') not in (none, '') else 10 }}"
+                   min="0" max="1000" step="any"
+                   title="Times faster than it happened: 10 replays an hour in six minutes; 0 is as fast as the SIEM allows">
+        </div>
+    </div>
+</fieldset>
 {% if when %}
 <fieldset class="sim-start__set">
     <legend class="form-label">When</legend>

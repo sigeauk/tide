@@ -26,7 +26,9 @@ from __future__ import annotations
 import json
 import logging
 from datetime import date, datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Tuple
+
+from app.services import permissions
 
 logger = logging.getLogger(__name__)
 
@@ -195,6 +197,13 @@ def import_tenant(conn, tables: Dict[str, dict], client_id: Optional[str] = None
     # give each system its own copy, exactly as upgrading does.
     from app.services.database import DatabaseService
     DatabaseService.split_system_baselines(conn)
+    # Rules from an export made before TIDE kept their facts get them now, from their JSON.
+    if (summary.get("detection_rules") or {}).get("added"):
+        from app.services import rule_facts
+        try:
+            rule_facts.fill(conn)
+        except Exception:  # noqa: BLE001 - the next start-up works them out
+            logger.warning("Could not work out the facts of the imported rules", exc_info=True)
     return summary
 
 
@@ -204,7 +213,7 @@ _USER_FIELDS = ["username", "email", "full_name", "auth_provider", "is_active", 
 
 
 def export_users(conn) -> dict:
-    """Users + tenant roles/assignments/permissions, keyed by names and slugs (no secrets)."""
+    """Users + tenant roles/assignments and each client's Role Templates, keyed by names and slugs (no secrets)."""
     slug = {r[0]: r[1] for r in conn.execute("SELECT id, slug FROM clients").fetchall()}
     role = {r[0]: r[1] for r in conn.execute("SELECT id, name FROM roles").fetchall()}
     users = []
@@ -224,22 +233,40 @@ def export_users(conn) -> dict:
             if role.get(rid)
         ]
         users.append(entry)
-    permissions = [
-        {"tenant": slug.get(cid), "role": role.get(rid), "resource": res,
-         "can_read": bool(r), "can_write": bool(w)}
-        for rid, cid, res, r, w in conn.execute(
-            "SELECT role_id, client_id, resource, can_read, can_write FROM role_permissions").fetchall()
-        if role.get(rid)
+    templates = [
+        {"tenant": slug.get(cid), "role": role.get(rid), "group": group, "access": access}
+        for cid, rid, group, access in conn.execute(
+            "SELECT client_id, role_id, perm_group, access FROM role_access").fetchall()
+        if role.get(rid) and slug.get(cid)
     ]
-    return {"users": users, "role_permissions": permissions}
+    return {"users": users, "role_access": templates}
 
 
-def import_users(conn, payload: dict, tenant_map: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+def _exported_templates(payload: dict) -> Dict[Tuple[str, str], Dict[str, str]]:
+    """{(tenant slug, role): {group: access}} from an export: its Role Templates, or, from before
+    7.1.5, its per-page rows (role_permissions) as migration 118 reads them."""
+    out: Dict[Tuple[str, str], Dict[str, str]] = {}
+    for t in payload.get("role_access") or []:
+        if permissions.clean(t.get("group") or "", t.get("access") or ""):
+            out.setdefault((t.get("tenant"), t.get("role")), {})[t["group"]] = t["access"]
+    pages: Dict[Tuple[str, str], list] = {}
+    for p in payload.get("role_permissions") or []:
+        pages.setdefault((p.get("tenant"), p.get("role")), []).append(
+            (p.get("resource"), bool(p.get("can_read")), bool(p.get("can_write"))))
+    for key, rows in pages.items():
+        for group, (access, _differed, _pages) in permissions.from_pages(rows).items():
+            out.setdefault(key, {}).setdefault(group, access)
+    return out
+
+
+def import_users(conn, payload: dict, tenant_map: Optional[Dict[str, str]] = None,
+                 new_clients: Iterable[str] = ()) -> Dict[str, Any]:
     """Add users missing from the target (matched by username). Existing users are left untouched.
 
     ``tenant_map`` maps an exported tenant slug to the target client id, so the
     assignments of the tenant just imported follow it even when the client was
-    created under a different slug."""
+    created under a different slug. A client in ``new_clients`` (made by this import) takes the
+    export's Role Templates; any other keeps its own."""
     slug_to_id = {r[0]: r[1] for r in conn.execute("SELECT slug, id FROM clients").fetchall()}
     slug_to_id.update({k: v for k, v in (tenant_map or {}).items() if k and v})
     role_to_id = {r[0]: r[1] for r in conn.execute("SELECT name, id FROM roles").fetchall()}
@@ -275,22 +302,19 @@ def import_users(conn, payload: dict, tenant_map: Optional[Dict[str, str]] = Non
                     "INSERT INTO user_roles (user_id, client_id, role_id) VALUES (?, ?, ?) "
                     "ON CONFLICT DO NOTHING", [uid, cid, rid])
         added.append(username)
-    perms_added = 0
-    for p in payload.get("role_permissions") or []:
-        cid, rid = slug_to_id.get(p.get("tenant")), role_to_id.get(p.get("role"))
-        if not (cid and rid and p.get("resource")):
+    templates_set = 0
+    fresh = set(new_clients)
+    for (tenant, role), groups in _exported_templates(payload).items():
+        cid, rid = slug_to_id.get(tenant), role_to_id.get(role)
+        if not (cid in fresh and rid and role in permissions.EDITABLE_ROLES):
             continue
-        if conn.execute(
-                "SELECT 1 FROM role_permissions WHERE role_id = ? AND client_id = ? AND resource = ?",
-                [rid, cid, p["resource"]]).fetchone():
-            continue
-        conn.execute(
-            "INSERT INTO role_permissions (role_id, client_id, resource, can_read, can_write) "
-            "VALUES (?, ?, ?, ?, ?)",
-            [rid, cid, p["resource"], bool(p.get("can_read")), bool(p.get("can_write"))])
-        perms_added += 1
+        for group, access in groups.items():
+            conn.execute("DELETE FROM role_access WHERE client_id = ? AND role_id = ? AND perm_group = ?", [cid, rid, group])
+            conn.execute("INSERT INTO role_access (client_id, role_id, perm_group, access) VALUES (?, ?, ?, ?)",
+                         [cid, rid, group, access])
+            templates_set += 1
     return {"added": added, "existing": existing, "local_without_password": no_password,
-            "permissions_added": perms_added}
+            "role_templates_set": templates_set}
 
 
 # ── Envelope ────────────────────────────────────────────────────────────────

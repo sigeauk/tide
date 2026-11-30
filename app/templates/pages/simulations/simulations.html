@@ -66,20 +66,43 @@
                     {% for s in siems %}<option value="{{ s.id }}">{{ s.label }}</option>{% endfor %}
                 </select>
             </div>
+            <div class="filter-group">
+                <label class="form-label" for="sim-index-prefix">Index prefix</label>
+                <input id="sim-index-prefix" name="index_prefix" type="text" class="form-input" value="{{ default_prefix }}"
+                       required maxlength="40" pattern="[a-z0-9][a-z0-9_]*" spellcheck="false" autocomplete="off"
+                       title="How the simulation's logs are named on the SIEM: {{ default_prefix }} sends them to {{ default_prefix }}-<source>-<namespace>, and its rules, index template and data view use those names alone. Lower-case letters, digits and _. Avoid one starting with logs: your rules in other spaces that search logs* would see its events and raise alerts">
+            </div>
+            <div class="filter-group">
+                <label class="form-label" for="sim-space-name">Space name</label>
+                <input id="sim-space-name" name="space_name" type="text" class="form-input" maxlength="200"
+                       placeholder="Simulation: and its scenario's name" autocomplete="off"
+                       title="The name of the simulation's Kibana space, as your players see it in Kibana. Left empty, it is Simulation: and its scenario's name. The space's id is sim-{{ new_id }} either way">
+            </div>
+            <div class="filter-group">
+                <label class="form-label" for="sim-namespace">Namespace</label>
+                <input id="sim-namespace" name="namespace" type="text" class="form-input" value="sim{{ new_id }}"
+                       required maxlength="40" pattern="[a-z0-9_]+" spellcheck="false" autocomplete="off"
+                       title="The end of the simulation's data stream names: {{ default_prefix }}-<source>-sim{{ new_id }} unless you change it. Lower-case letters, digits and _. Cleaning the simulation up deletes its data streams there, so TIDE won't start it under a namespace your SIEM already has data in">
+                <input type="hidden" name="sim_id" value="{{ new_id }}">
+            </div>
         </div>
         {{ scenario_fields(scenarios) }}
         <fieldset class="sim-start__set">
             <legend class="form-label">Players</legend>
-            {% if users %}<p class="form-hint">None yet is fine: you can add players while it runs.</p>{% endif %}
-            {% for u in users %}
-            <label class="role-checkbox sim-choice">
-                <input type="checkbox" name="players" value="{{ u.id }}"> <span>{{ u.full_name or u.username }} <span class="text-secondary text-sm">{{ u.username }}</span></span>
-            </label>
+            {% if users %}
+            <p class="rm-note rm-note--info">{{ icon('info', '13') }} None yet is fine: you can add players while it runs.</p>
+            <div class="sim-start__list">
+                {% for u in users %}
+                <label class="role-checkbox sim-choice">
+                    <input type="checkbox" name="players" value="{{ u.id }}"> <span>{{ u.full_name or u.username }} <span class="text-secondary text-sm">{{ u.username }}</span></span>
+                </label>
+                {% endfor %}
+            </div>
             {% else %}
             <p class="rm-empty">This client has no users to play it.</p>
-            {% endfor %}
+            {% endif %}
         </fieldset>
-        <div class="modal-actions">
+        <div class="modal-actions sim-start__actions">
             <button name="Start Simulation" type="submit" class="btn btn-primary">
                 {{ icon('play', '15') }} Start simulation
             </button>

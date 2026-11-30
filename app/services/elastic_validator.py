@@ -3,7 +3,8 @@ client's custom rules.
 
 It is Elastic's detection-rules package, installed in the image in a Python environment of its own
 (``PYTHON``): it pins packages TIDE ships newer versions of. ``elastic_validator_runner.py`` runs in it,
-one process per check; this module starts it and keeps what it found.
+kept running between checks while TIDE is used (the kept validator, below); this module starts it and
+keeps what it found.
 
 What it says about a rule's query (``problems``, as the runner gives them):
 - an error: Elastic can't parse the query, or a value doesn't fit its field's type. Rule form Save,
@@ -15,21 +16,29 @@ Elastic's conventions for its own repository aren't checked (see the runner).
 
 At each sync, and on Sync this rule, the destination's custom rules are checked (``check_synced``) when
 what is checked changed since (``fingerprint``: the query and what it searches, the catalogue's fields
-for its patterns, the destination's Elastic version, Elastic's validator), and the result is kept in the
-client's ``rule_elastic_checks`` for Rule Monitoring (``rule_issues.elastic_findings``). Elastic's prebuilt
-rules aren't checked: Elastic checked them. In an image without the validator nothing is checked or said.
+the rule names in its patterns, the destination's Elastic version, Elastic's validator), and the result
+is kept in the client's ``rule_elastic_checks`` for Rule Monitoring (``rule_issues.elastic_findings``).
+Elastic's prebuilt rules aren't checked: Elastic checked them. In an image without the validator nothing
+is checked or said.
 """
 from __future__ import annotations
 
+import atexit
+import fnmatch
 import glob
 import hashlib
 import json
 import logging
 import os
+import re
 import subprocess  # nosec B404 # runs Elastic's validator, a fixed script, in the image's own venv
+import threading
 import time
 from datetime import datetime
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+
+from app.log import siem_label
+from app.services import many_rows
 
 logger = logging.getLogger(__name__)
 
@@ -85,30 +94,163 @@ def run(rules: Dict[str, Dict[str, Any]], fields: Dict[str, Dict[str, str]], sta
         timeout: int = SYNC_TIMEOUT_S) -> Optional[Dict[str, List[Dict[str, Any]]]]:
     """Elastic's problems with each of ``rules`` (``{key: rule as Kibana holds it}``), given the fields
     the client's indexes have (``{pattern: {field: type}}``) and the destination's Elastic version:
-    ``{key: [problem]}``. None when it isn't in this image or didn't answer, which is logged."""
+    ``{key: [problem]}``. None when it isn't in this image or didn't answer, which is logged. The kept
+    validator answers when it can (``_kept_answer``); otherwise a process of its own, as before."""
     if not available() or not rules:
         return {} if available() else None
     request = {"rules": {k: {f: r.get(f) for f in CHECKED if r.get(f) not in (None, "", [])} for k, r in rules.items()},
                "fields": fields, "stack": stack}
     started = time.perf_counter()
-    try:
-        done = subprocess.run([PYTHON, "-I", RUNNER], input=json.dumps(request, default=str), capture_output=True,  # nosec B603 # a fixed command, the rules go in on stdin
-                              text=True, timeout=timeout, check=False)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        logger.warning("Elastic's validator didn't answer for %d rules: %s", len(rules), exc)
+    answer = _kept_answer(request, timeout) if keep_enabled() else None
+    if answer is _TIMED_OUT:
+        logger.warning("Elastic's validator didn't answer in %s s for %d rules", timeout, len(rules))
         return None
-    for line in (done.stderr or "").splitlines()[-20:]:
-        logger.info(line[:500])
-    if done.returncode != 0:
-        logger.warning("Elastic's validator failed (exit %s) for %d rules", done.returncode, len(rules))
-        return None
-    try:
-        results = json.loads(done.stdout or "{}").get("results") or {}
-    except ValueError:
-        logger.warning("Elastic's validator gave an answer TIDE can't read")
-        return None
-    logger.info(f"[perf] Elastic's validator: {len(rules)} rules in {(time.perf_counter() - started) * 1000:.0f}ms")
+    how = "kept"
+    if answer is None:
+        how = "own process"
+        try:
+            done = subprocess.run([PYTHON, "-I", RUNNER], input=json.dumps(request, default=str), capture_output=True,  # nosec B603 # a fixed command, the rules go in on stdin
+                                  text=True, timeout=timeout, check=False)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            logger.warning("Elastic's validator didn't answer for %d rules: %s", len(rules), exc)
+            return None
+        for line in (done.stderr or "").splitlines()[-20:]:
+            logger.info(line[:500])
+        if done.returncode != 0:
+            logger.warning("Elastic's validator failed (exit %s) for %d rules", done.returncode, len(rules))
+            return None
+        try:
+            answer = json.loads(done.stdout or "{}")
+        except ValueError:
+            logger.warning("Elastic's validator gave an answer TIDE can't read")
+            return None
+    results = answer.get("results") or {}
+    logger.info(f"[perf] Elastic's validator: {len(rules)} rules in {(time.perf_counter() - started) * 1000:.0f}ms ({how})")
     return {k: list(v or []) for k, v in results.items()}
+
+
+# ── the kept validator ──────────────────────────────────────────────────
+# Starting Elastic's validator costs about 3.5 s (its Python and Elastic's schemas), most of a rule save's
+# time, while checking a rule takes milliseconds. So one process is kept and asked again: started at the
+# first check, it exits by itself after KEEP_IDLE_S with no work (so its memory is held only while TIDE is
+# used) and is replaced after KEEP_REQUESTS checks. One check at a time: a second meanwhile runs in a
+# process of its own, as before. A kept process that fails or has died is stopped and the check tried
+# once in a fresh one, then in a process of its own; one that doesn't answer in time is stopped and the
+# check isn't tried again until the next sync, as before (a process of its own would take as long).
+# ELASTIC_VALIDATOR_KEEP=false turns it off. It waits for work and runs nothing on a timer.
+KEEP_IDLE_S = 900
+KEEP_REQUESTS = 200
+_TIMED_OUT = object()
+
+
+def keep_enabled() -> bool:
+    return os.getenv("ELASTIC_VALIDATOR_KEEP", "true").strip().lower() not in ("0", "false", "no", "off")
+
+
+class _Kept:
+    def __init__(self) -> None:
+        self.proc: Optional[subprocess.Popen] = None
+        self.served = 0
+        self.lock = threading.Lock()
+
+
+_kept = _Kept()
+
+
+def _drain(stream) -> None:
+    """Log what a kept validator says on stderr (a rule Elastic couldn't check), until it exits."""
+    try:
+        for line in stream:
+            if line.strip():
+                logger.info(line.rstrip()[:500])
+    except (OSError, ValueError):
+        pass
+
+
+def _start_kept() -> subprocess.Popen:
+    proc = subprocess.Popen([PYTHON, "-I", RUNNER, "--serve", str(KEEP_IDLE_S)],  # nosec B603 # a fixed command in the image's own venv
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
+    threading.Thread(target=_drain, args=(proc.stderr,), name="elastic-validator-stderr", daemon=True).start()
+    return proc
+
+
+def _stop(proc: Optional[subprocess.Popen]) -> None:
+    if proc is None:
+        return
+    try:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(timeout=5)
+    except Exception:  # noqa: BLE001 - it is gone or going either way
+        pass
+    for stream in (proc.stdin, proc.stdout):
+        try:
+            if stream:
+                stream.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _read_line(proc: subprocess.Popen, timeout: float) -> Optional[str]:
+    """One line from the kept validator, or None when none came within ``timeout``."""
+    box: List[str] = []
+    reader = threading.Thread(target=lambda: box.append(proc.stdout.readline()), daemon=True)
+    reader.start()
+    reader.join(max(0.0, timeout))
+    return box[0] if box else None
+
+
+def _kept_answer(request: Dict[str, Any], timeout: float) -> Any:
+    """The kept validator's answer to ``request``; None when it is busy with another check or failed
+    (then stopped), so the caller runs a process of its own; ``_TIMED_OUT`` when it didn't answer in time."""
+    if not _kept.lock.acquire(blocking=False):
+        return None
+    try:
+        for _attempt in (1, 2):                  # a second time in a fresh one: the last may have just exited idle
+            proc = _kept.proc
+            if proc is None or proc.poll() is not None or _kept.served >= KEEP_REQUESTS:
+                _stop(proc)
+                try:
+                    proc = _kept.proc = _start_kept()
+                except OSError as exc:
+                    logger.warning("Could not start Elastic's validator to keep: %s", exc)
+                    _kept.proc = None
+                    return None
+                _kept.served = 0
+            try:
+                proc.stdin.write(json.dumps(request, default=str) + "\n")
+                proc.stdin.flush()
+                line = _read_line(proc, timeout)
+            except (OSError, ValueError):
+                line = None
+            answer = None
+            if line:
+                try:
+                    answer = json.loads(line)
+                except ValueError:
+                    answer = None
+            if isinstance(answer, dict) and "results" in answer:
+                _kept.served += 1
+                return answer
+            if isinstance(answer, dict) and answer.get("error"):
+                logger.warning("The kept Elastic validator couldn't check %d rules: %s", len(request["rules"]), answer["error"])
+            _stop(proc)
+            _kept.proc = None
+            if line is None:                    # it didn't answer in time: a fresh one wouldn't either
+                return _TIMED_OUT
+        return None
+    finally:
+        _kept.lock.release()
+
+
+def stop_kept() -> None:
+    """Stop the kept validator (TIDE shutting down; tests)."""
+    with _kept.lock:
+        _stop(_kept.proc)
+        _kept.proc = None
+
+
+atexit.register(stop_kept)
 
 
 # ── what it needs: the client's fields, the destination's version ───────
@@ -122,7 +264,8 @@ def fields_for(db, siem_id: str, patterns: Iterable[str]) -> Dict[str, Dict[str,
     try:
         entries = MappingCatalogue(db, siem_id).entries(patterns)
     except Exception:  # noqa: BLE001 - checked against Elastic's schemas alone then
-        logger.warning("Could not read the field catalogue of SIEM %s for Elastic's validator", siem_id, exc_info=True)
+        logger.warning("Could not read the field catalogue of SIEM %s for Elastic's validator", siem_label(siem_id),
+                       exc_info=True)
         return {}
     return {p: {f: str((info or ["keyword"])[0]) for f, info in (e.fields or {}).items()}
             for p, e in entries.items() if e.status == OK}
@@ -232,21 +375,47 @@ def verdict(problems: Optional[List[Dict[str, Any]]], stop: bool, doing: str) ->
 # ── at a sync ───────────────────────────────────────────────────────────
 
 def ensure(conn) -> None:
+    from app.services.rule_facts import ready
+    ready(conn)              # the facts' columns the custom rules are picked by
     conn.execute(DDL)
 
 
+# A name as a query writes a field (``process.name``, ``@timestamp``, ``kubernetes.labels.app/name``), and one
+# with a wildcard in it (``process.*``). A lone ``*`` (match anything, any value) names no field.
+_NAME = re.compile(r"[@\w][\w.@/-]*")
+_WILD = re.compile(r"[\w.@/-]*\*[\w.@/*-]*")
+
+
+def named_fields(rule: Dict[str, Any], fields: Dict[str, str]) -> Dict[str, str]:
+    """Of one index pattern's ``fields`` (``{field: type}``), those the rule's checked parts could name: a
+    field written out in them, one whose last part is (KQL's nested ``process:{ name: … }``), or one a
+    wildcard in them matches. Elastic's validator looks up only the fields a rule's query names, so
+    whether these exist and their types is all of the pattern its check depends on. The index patterns
+    themselves (``logs-*``) name no field."""
+    text = json.dumps([rule.get(k) for k in CHECKED if k not in ("index", "threat_index")], default=str)
+    names = set(_NAME.findall(text))
+    wild = sorted(w for w in set(_WILD.findall(text)) if w.strip("*"))
+    matches = re.compile("|".join(fnmatch.translate(w) for w in wild)).match if wild else (lambda _f: None)
+    return {f: t for f, t in fields.items() if f in names or f.rsplit(".", 1)[-1] in names or matches(f)}
+
+
 def fingerprint(rule: Dict[str, Any], fields: Dict[str, Dict[str, str]], stack: Optional[str], made_by: str) -> str:
-    """What a rule's check depends on, as a hash: when it changes, the rule is checked again."""
+    """What a rule's check depends on, as a hash: when it changes, the rule is checked again. Of each of
+    its patterns' fields, only those it could name (``named_fields``) count, so a field added to an index
+    pattern doesn't send every rule searching it back to the validator."""
     body = json.dumps({"rule": {k: rule.get(k) for k in CHECKED}, "stack": stack, "by": made_by,
-                       "fields": {p: sorted((fields.get(p) or {}).items()) for p in _patterns(rule)}},
+                       "fields": {p: sorted(named_fields(rule, fields.get(p) or {}).items()) for p in _patterns(rule)}},
                       sort_keys=True, default=str)
     return hashlib.sha256(body.encode()).hexdigest()[:32]
 
 
+# The custom rules of a SIEM's spaces, or the rules of a key list among them: only theirs is read.
 _RULES_SQL = """
     SELECT rule_id, space, raw_data FROM detection_rules
-    WHERE siem_id = ? AND NOT COALESCE(deprecated, false) AND NOT {prebuilt}
+    WHERE siem_id = ? AND list_contains(?::VARCHAR[], space) AND NOT COALESCE(deprecated, false) AND NOT {prebuilt}{keys}
 """
+_KEYS_SQL = (" AND EXISTS (SELECT 1 FROM (SELECT unnest(?::VARCHAR[]) AS r, unnest(?::VARCHAR[]) AS sp) x "
+             "WHERE x.r = rule_id AND x.sp = space)")
 
 
 def check_synced(db, client_id: str, scopes: Iterable[Tuple[str, str]],
@@ -266,8 +435,14 @@ def check_synced(db, client_id: str, scopes: Iterable[Tuple[str, str]],
         siem = db.get_siem_inventory_item(siem_id) or {}
         with db.get_connection() as conn:
             ensure(conn)
-            rows = [(r[0], r[1], r[2]) for r in conn.execute(_RULES_SQL.format(prebuilt=PREBUILT_SQL), [siem_id]).fetchall()
-                    if r[1] in spaces and (rule_keys is None or (r[0], siem_id, r[1]) in rule_keys)]
+            params: List[Any] = [siem_id, sorted(spaces)]
+            if rule_keys is not None:
+                mine = sorted((r, sp) for r, s, sp in rule_keys if s == siem_id and sp in spaces)
+                if not mine:
+                    continue
+                params += [[r for r, _sp in mine], [sp for _r, sp in mine]]
+            rows = [(r[0], r[1], r[2]) for r in conn.execute(
+                _RULES_SQL.format(prebuilt=PREBUILT_SQL, keys=_KEYS_SQL if rule_keys is not None else ""), params).fetchall()]
             kept = {(r[0], r[1]): r[2] for r in conn.execute(
                 "SELECT rule_id, space, fingerprint FROM rule_elastic_checks WHERE siem_id = ?", [siem_id]).fetchall()}
         rules = {}
@@ -287,14 +462,15 @@ def check_synced(db, client_id: str, scopes: Iterable[Tuple[str, str]],
             if found is None:
                 break                        # not checked: tried again at the next sync
             now = datetime.now()
-            with db.get_connection() as conn:
-                for k in part:
-                    problems = found.get(f"{k[0]}\x1f{k[1]}", [])
-                    stats["problems"] += len(problems)
-                    conn.execute("INSERT INTO rule_elastic_checks VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT "
-                                 "(rule_id, siem_id, space) DO UPDATE SET fingerprint = EXCLUDED.fingerprint, "
-                                 "checked_at = EXCLUDED.checked_at, problems = EXCLUDED.problems",
-                                 [k[0], siem_id, k[1], prints[k], now, json.dumps(problems)])
+            results = []
+            for k in part:
+                problems = found.get(f"{k[0]}\x1f{k[1]}", [])
+                stats["problems"] += len(problems)
+                results.append([k[0], siem_id, k[1], prints[k], now, json.dumps(problems)])
+            with db.get_connection() as conn:       # a few statements for the batch: one each was a write to disk each
+                many_rows.insert(conn, "INSERT INTO rule_elastic_checks", results,
+                                 tail="ON CONFLICT (rule_id, siem_id, space) DO UPDATE SET fingerprint = EXCLUDED.fingerprint, "
+                                      "checked_at = EXCLUDED.checked_at, problems = EXCLUDED.problems")
             stats["checked"] += len(part)
         if rule_keys is None:
             with db.get_connection() as conn:       # rules no longer there, or now prebuilt

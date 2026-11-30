@@ -18,6 +18,8 @@ from app.services import elastic_rules as er
 from app.services import hunt_runner
 from app.services import hunting
 
+from app.log import rule_label, siem_label
+
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/hunting", tags=["hunting"])
@@ -82,7 +84,7 @@ def hunt_detail(request: Request, source: str, hunt_id: str, user: CurrentUser, 
     coverage = {"covered_ttps": db.get_all_covered_ttps(client_id=client_id),
                 "ttp_rule_counts": db.get_ttp_rule_counts(client_id=client_id)}
     dests = hunt_runner.destinations_for(db, client_id)
-    run = {"destinations": dests, "can_save": not user or user.can_write("page:hunting")}
+    run = {"destinations": dests, "can_save": not user or user.can_write("libraries")}
     index = hunt_runner.clean_index(index or (dests[0]["index"] if dests else ""))
     templates = request.app.state.templates
     if source == "elastic":
@@ -133,7 +135,8 @@ def run_hunt(
     if problem:
         return error(problem)
     result = hunt_runner.run(siem, query, kind, lookback, index)
-    logger.info("Hunting query %s/%s #%d run on SIEM %s by %s: %s", source, hunt_id, query_no, siem["id"],
+    logger.info("Hunting query %s/%s #%d run on SIEM %s by %s: %s", source, rule_label(hunt.get("name"), hunt_id),
+                query_no, siem_label(siem),
                 getattr(user, "username", ""), "ok" if result["ok"] else result["error"][:200])
     return request.app.state.templates.TemplateResponse(request, "partials/hunt_run_result.html", {
         "result": result, "siem_label": siem.get("label") or siem["id"], "ran_query": ran_query, "n": query_no if slot is None else slot,
@@ -163,7 +166,7 @@ def save_hunt(
                 if link else "")
         return HTMLResponse(f'<p class="hunt-save-result__line hunt-save-result__line--{tone}">{escape(text)}{more}</p>')
 
-    if user and not user.can_write("page:hunting"):
+    if user and not user.can_write("libraries"):
         return reply("Saving to Kibana needs edit access to the Hunting page.", "error")
     siem, space = hunt_runner.destination(db, client_id, destination)
     if not siem:
@@ -181,7 +184,8 @@ def save_hunt(
     result = hunt_runner.save_search(siem, space, hunt_runner.saved_search_id(source, hunt_id, query_no),
                                      title, description, query, lookback)
     dest_name = next((d["label"] for d in hunt_runner.destinations_for(db, client_id) if d["value"] == destination), space)
-    logger.info("Hunting query %s/%s #%d saved to %s/%s by %s: %s", source, hunt_id, query_no, siem["id"], space,
+    logger.info("Hunting query %s/%s #%d saved to %s/%s by %s: %s", source, rule_label(hunt.get("name"), hunt_id),
+                query_no, siem_label(siem), space,
                 getattr(user, "username", ""), "ok" if result["ok"] else result["error"][:200])
     if not result["ok"]:
         return reply(result["error"], "error")

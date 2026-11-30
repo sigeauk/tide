@@ -1748,7 +1748,11 @@ def _check_rules_state() -> None:
             _warn(f"tenant '{name}': rules were last synced {_age(newest)}")
 
         # scoring: model version, distribution, weakest checks
-        detail_rows = _rows(conn, "SELECT score, raw_data->'score_detail', coalesce(deprecated, false) FROM detection_rules") or []
+        # The score detail's own column (rule_facts), or inside the JSON of a database from before it moved.
+        detail_rows = (_rows(conn, "SELECT score, COALESCE(score_detail, CAST(raw_data->'score_detail' AS VARCHAR)), "
+                                   "coalesce(deprecated, false) FROM detection_rules")
+                       or _rows(conn, "SELECT score, raw_data->'score_detail', coalesce(deprecated, false) FROM detection_rules")
+                       or [])
         versions, buckets, scores = {}, [0] * 5, []
         comp_fracs: dict[str, list] = {}
         comp_na: dict[str, int] = {}
@@ -1965,7 +1969,7 @@ def _check_users_tenants() -> None:
             _info(f"tenant '{name}' has no SIEM linked, so it cannot sync rules")
         if users == 0:
             _info(f"tenant '{name}' has no users assigned")
-    print(f"\n  roles: {_one(shared, 'SELECT count(*) FROM roles') or 0}, role permission rows: {_one(shared, 'SELECT count(*) FROM role_permissions') or 0}")
+    print(f"\n  roles: {_one(shared, 'SELECT count(*) FROM roles') or 0}, Role Templates rows: {_one(shared, 'SELECT count(*) FROM role_access') or 0}")
 
     st = _settings()
     kc_users = sum(n for p, n in providers if "keycloak" in str(p).lower() or "sso" in str(p).lower())

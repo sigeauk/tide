@@ -186,7 +186,7 @@ def page_context(db, client_id: str, params, user=None) -> Dict[str, Any]:
         "reason_titles": {k: issues[k].meaning for k, _ in rule_tuning.reason_options()},
         "fixer_options": list(rule_issues.FIXERS.items()), "source_options": list(rule_tuning.SOURCES),
         "show_options": list(rule_tuning.SHOW), "sort_options": list(rule_tuning.SORTS),
-        "can_tune": not user or user.can_write("page:rule_tuning"), "can_fix": not user or user.can_write("page:rules"),
+        "can_tune": not user or user.can_write("tuning"), "can_fix": not user or user.can_write("rules"),
         # What every request from the page sends along: the filter bar's fields only.
         "filter_include": ", ".join(f"#rtune-filters [name='{n}']" for n in
                                     ("search", "scope", "issue", "fixer", "source", "show", "sort")),

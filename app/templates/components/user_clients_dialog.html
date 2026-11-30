@@ -1,0 +1,33 @@
+{#
+  Settings → Management → Users › a user's ⋮ › Clients (api.management.user_clients_dialog): the clients
+  they are on, ticked, out of those the admin may put people on (every one for a super admin). Save posts
+  the ticked ones (update_user_clients), which redraws Users and closes the dialog.
+  Context: target (their users row), clients, on (the ids of the clients they are on).
+#}
+{% from "macros/modal.html" import close_button, empty_state %}
+<div class="modal-overlay" data-click="backdrop.remove">
+    <div class="modal-content modal-sm" data-stop-click role="dialog" aria-modal="true" aria-labelledby="user-clients-title">
+        <div class="modal-header">
+            <h3 class="modal-title" id="user-clients-title">Clients</h3>
+            {{ close_button('data-click="modal.remove"', 'Cancel') }}
+        </div>
+        <form name="Save Clients" hx-post="/api/management/users/{{ target.id }}/clients" hx-target="#management-content"
+              hx-swap="innerHTML" class="stack gap-ms">
+            <p class="text-secondary m-0">The clients <strong>{{ target.username }}</strong> is on. Their roles on each are
+                set on the client's page, under <strong>Users</strong>.</p>
+            {% if clients %}
+            <div class="mgmt-client-checklist stack gap-xs">
+                {% for c in clients %}
+                <label class="role-checkbox"><input type="checkbox" name="client_ids" value="{{ c.id }}"{% if c.id in on %} checked{% endif %}> {{ c.name }}</label>
+                {% endfor %}
+            </div>
+            {% else %}
+            <p class="rm-empty">No client you can add people to.</p>
+            {% endif %}
+            <div class="modal-actions">
+                <button name="Cancel" type="button" class="btn btn-secondary" data-click="modal.remove">Cancel</button>
+                <button name="Save" type="submit" class="btn btn-primary">Save</button>
+            </div>
+        </form>
+    </div>
+</div>

@@ -17,6 +17,7 @@ from app.api.deps import DbDep, CurrentUser, RequireUser, SettingsDep, ActiveCli
 from app.services import errors
 from app.services.database import validation_key, rule_state
 from app.services.rule_origins import is_prebuilt
+from app.log import rule_label, siem_label, client_label
 from app.models.rules import RuleFilters, RuleHealthMetrics, DetectionRule, rule_language_name, rule_type_name
 
 import logging
@@ -1168,7 +1169,7 @@ def _resolve_kibana_url(db, rule, client_id: str) -> str:
             if s.get("id") == siem_id:
                 return s.get("kibana_url") or ""
     except Exception:
-        logger.debug("kibana_url resolution failed for rule siem_id=%s", siem_id)
+        logger.debug("kibana_url resolution failed for rule on SIEM %s", siem_label(siem_id))
     return ""
 
 
@@ -1526,7 +1527,7 @@ def validate_rule(
                 detail={"message": validation_reason, "reason": validation_reason},
             )
         except Exception:
-            logger.exception("Failed to write validation history for rule %s", rule_id)
+            logger.exception("Failed to write validation history for rule %s", rule_label(rule.name, rule_id))
     rule = db.get_rule_by_id(
         rule_id, space, siem_id=siem_id, thresholds=thresholds, client_id=client_id
     )
@@ -1607,7 +1608,7 @@ async def test_rule(
         client_siems = db.get_client_siems(client_id)
     except Exception:
         client_siems = []
-        logger.exception("Failed to load client SIEMs for client %s", client_id)
+        logger.exception("Failed to load client SIEMs for client %s", client_label(client_id))
 
     if resolved_siem_id:
         for s in client_siems:
@@ -1616,9 +1617,9 @@ async def test_rule(
                 break
         if siem is None:
             logger.warning(
-                "test_rule: rule siem_id=%s is not assigned to active client %s; "
+                "test_rule: rule's SIEM %s is not assigned to active client %s; "
                 "refusing to fall back to space-match to avoid leaking across tenants",
-                resolved_siem_id, client_id,
+                siem_label(resolved_siem_id), client_label(client_id),
             )
             return HTMLResponse(
                 '<div class="test-result test-error">'
@@ -1659,7 +1660,7 @@ async def test_rule(
     logger.info(
         "test_rule resolved SIEM client=%s space=%s siem_label=%s siem_id=%s "
         "kibana_url=%s destination=%s api_key_prefix=%s api_key_len=%d es_url=%s",
-        client_id, space, siem.get("label"), siem.get("id"),
+        client_label(client_id), space, siem.get("label"), siem.get("id"),
         siem.get("kibana_url"), siem.get("name"),
         _key[:8] + "..." if _key else "<empty>", len(_key),
         siem.get("elasticsearch_url"),
@@ -1687,7 +1688,7 @@ async def test_rule(
                 _search_time_rule_id(rule), rule.siem_id or resolved_siem_id, rule.space or space,
             )
         except Exception:
-            logger.exception("Could not read recorded search times for %s", rule_id)
+            logger.exception("Could not read recorded search times for rule %s", rule_label(rule.name, rule_id))
 
         templates = request.app.state.templates
         return templates.TemplateResponse(
@@ -1767,7 +1768,7 @@ async def record_test_search_time(
                     "search_ms": ms, "mode": mode},
         )
     except Exception:
-        logger.exception("Could not write search-time history for %s", rule_id)
+        logger.exception("Could not write search-time history for rule %s", rule_label(rule.name, rule_id))
 
     from html import escape
     what = "is now this rule's search time" if mode == "replace" else "was added to this rule's average"
@@ -1822,7 +1823,7 @@ async def resolve_duplicate_rules(request: Request, db: DbDep, user: RequireUser
             logger.info(
                 "Merged duplicate rule group (client=%s siem=%s space=%s): kept %s, dropped %s "
                 "(%d baseline link(s) moved) by %s",
-                client_id, siem_id, space, keep, drop_ids, result["moved_links"], username,
+                client_label(client_id), siem_label(siem_id), space, keep, drop_ids, result["moved_links"], username,
             )
 
     response = request.app.state.templates.TemplateResponse(
@@ -1883,7 +1884,7 @@ async def import_validation_file(
     username = user.name or user.username if user else "Unknown"
     logger.info(
         "Validation file imported by %s (client=%s): %d entries, overwrite=%s, checked_by_override=%r -> %s",
-        username, client_id, len(entries), do_overwrite, name_override, result,
+        username, client_label(client_id), len(entries), do_overwrite, name_override, result,
     )
 
     parts = [f"{result['added']} added"]
@@ -2268,7 +2269,7 @@ def _exceptions_for(db, rule, siem_id: Optional[str], space: str) -> Optional[di
         with db.get_connection() as conn:
             return rule_exceptions.for_rule(conn, siem_id or rule.siem_id or "", space or "default", raw["exceptions_list"])
     except Exception:
-        logger.warning("Could not read rule %s's exceptions", rule.rule_id, exc_info=True)
+        logger.warning("Could not read rule %s's exceptions", rule_label(rule.name, rule.rule_id), exc_info=True)
         return None
 
 
@@ -2279,7 +2280,7 @@ def _search_chart_for(db, rule, siem_id: Optional[str], space: str) -> Optional[
         samples = db.get_rule_search_samples(_search_time_rule_id(rule), siem_id or rule.siem_id or "", space or "default")
         return _build_search_chart(samples, raw.get("interval"))
     except Exception:
-        logger.warning("Could not chart rule %s's search times", rule.rule_id, exc_info=True)
+        logger.warning("Could not chart rule %s's search times", rule_label(rule.name, rule.rule_id), exc_info=True)
         return None
 
 
@@ -2566,7 +2567,8 @@ def _mapping_info(db, siem_id: str, rule) -> dict:
     try:
         info = MappingCatalogue(db, siem_id).describe(indices)
     except Exception:
-        logger.warning("Could not read the field catalogue for rule %s", getattr(rule, "rule_id", "?"), exc_info=True)
+        logger.warning("Could not read the field catalogue for rule %s",
+                       rule_label(getattr(rule, "name", ""), getattr(rule, "rule_id", "")), exc_info=True)
         return {}
     return {"label": _ago(info.get("oldest")), "known": info.get("known", 0), "patterns": info.get("patterns", 0)}
 
@@ -2586,7 +2588,8 @@ def _index_patterns(db, siem_id: str, rule) -> list:
     try:
         return MappingCatalogue(db, siem_id).pattern_states(patterns)
     except Exception:
-        logger.warning("Could not read index patterns for rule %s", getattr(rule, "rule_id", "?"), exc_info=True)
+        logger.warning("Could not read index patterns for rule %s",
+                       rule_label(getattr(rule, "name", ""), getattr(rule, "rule_id", "")), exc_info=True)
         return []
 
 
@@ -2693,18 +2696,18 @@ def card_oob_html(request, db, client_id: str, rule, settings) -> str:
     return f"<template>{item_html}</template>" if as_row else item_html   # htmx: rows need a <template> for OOB
 
 
-def _rule_covers(rule_id, siem_id, space, linked, client_id):
+def _rule_covers(rule_id, siem_id, space, linked, client_id, name=""):
     """The baseline techniques this rule covers (the rule window's Covers panel). Never fatal:
     the rule window must open even if the baseline tables are unreadable."""
     from app.inventory_engine import get_rule_coverage
     try:
         return get_rule_coverage(rule_id, siem_id, space, linked, client_id=client_id)
     except Exception:
-        logger.warning("Covers lookup failed for rule %s", rule_id, exc_info=True)
+        logger.warning("Covers lookup failed for rule %s", rule_label(name, rule_id), exc_info=True)
         return []
 
 
-def _covers_problems(rule_id, siem_id, space, client_id) -> List[str]:
+def _covers_problems(rule_id, siem_id, space, client_id, name="") -> List[str]:
     """Why this rule isn't effective coverage (the Covers panel's note, #79): the open Rule
     Monitoring findings that stop it working. Never fatal."""
     from app.inventory_engine import rule_states
@@ -2712,7 +2715,7 @@ def _covers_problems(rule_id, siem_id, space, client_id) -> List[str]:
         key = (rule_id, siem_id or "", space or "default")
         return (rule_states([key], client_id=client_id).get(key) or {}).get("problems", [])
     except Exception:
-        logger.warning("Could not tell whether rule %s is effective coverage", rule_id, exc_info=True)
+        logger.warning("Could not tell whether rule %s is effective coverage", rule_label(name, rule_id), exc_info=True)
         return []
 
 
@@ -2826,8 +2829,8 @@ def _build_rule_modal_context(
         "monitoring": [f for f in monitoring if f.get("kind") != "tuning"],
         "tuning": tuning,
         "gitlab_issues": about_issues,
-        "can_fix": user is None or user.can_write("page:rules"),
-        "can_tune": user is None or user.can_write("page:rule_tuning"),
+        "can_fix": user is None or user.can_write("rules"),
+        "can_tune": user is None or user.can_write("tuning"),
         "alerts": alerts,
         "alert_chart": _build_alert_chart(alerts["per_day"]) if alerts and alerts["total"] else None,
         "search_chart": _search_chart_for(db, rule, actual_siem, space),
@@ -2838,8 +2841,8 @@ def _build_rule_modal_context(
         "scope_label": scope_label,
         **dict(zip(("lifecycle_state", "lifecycle_title"), _lifecycle(rule, linked, db.get_offline_scopes()))),
         "linked_rules": linked,
-        "covers": _rule_covers(rule.rule_id, actual_siem, space, linked, client_id),
-        "covers_problems": _covers_problems(rule.rule_id, actual_siem, space, client_id),
+        "covers": _rule_covers(rule.rule_id, actual_siem, space, linked, client_id, rule.name),
+        "covers_problems": _covers_problems(rule.rule_id, actual_siem, space, client_id, rule.name),
         "move_targets": move_targets,
         "link_targets": link_targets,
         "delete_source_default": bool((db.get_client(client_id) or {}).get("delete_source_after_promotion", True)),
@@ -3187,8 +3190,8 @@ async def edit_rule(
             on_recreated=db.kibana_recreate_hook(client_id, rule_id, actual_siem_id, space, user.username, user.id),
         )
         if outcome != "updated":
-            logger.warning("Rule edit not saved (%s): rule_id=%s siem_id=%s space=%s %s",
-                           outcome, rule_id, actual_siem_id, space, message)
+            logger.warning("Rule edit not saved (%s): rule %s in %s/%s: %s",
+                           outcome, rule_label(rule.name, rule_id), siem_label(actual_siem_id), space, message)
         if outcome == "conflict":
             fields = ", ".join(_FIELD_LABELS.get(k, "data view" if k == "data_view_id" else k) for k in message.split(", "))
             await run_in_threadpool(sync_single_rule, db, client_id, rule_id, actual_siem_id, space, user.id, user.username)
@@ -3326,6 +3329,7 @@ def sync_single_rule(db, client_id: str, rule_id: str, siem_id: Optional[str], s
     except Exception as exc:
         return 502, errors.could_not("reach the SIEM, so nothing was changed", exc, "S", "Kibana"), ""
 
+    name = getattr(rule, "name", "") or ""
     if frame is None or frame.empty:
         if rule:
             db.set_rule_deprecated(rule_id, siem_id, space, True)
@@ -3336,6 +3340,7 @@ def sync_single_rule(db, client_id: str, rule_id: str, siem_id: Optional[str], s
     else:
         rec = frame.to_dict("records")[0]
         rec["siem_id"] = siem_id
+        name = rec.get("name") or name
         db.save_audit_results([rec], client_id=client_id, checkpoint=False)
         if isinstance(rec.get("search_sample"), dict):
             db.record_search_time_samples([{**rec["search_sample"], "siem_id": siem_id}])
@@ -3366,14 +3371,14 @@ def sync_single_rule(db, client_id: str, rule_id: str, siem_id: Optional[str], s
     try:
         elastic_validator.check_synced(db, client_id, [(siem_id, space)], rule_keys={(rule_id, siem_id, space)})
     except Exception:  # noqa: BLE001 - its last check stands
-        logger.warning("Elastic's validator didn't check rule %s", rule_id, exc_info=True)
+        logger.warning("Elastic's validator didn't check rule %s", rule_label(name, rule_id), exc_info=True)
     rule_issues.refresh_tenant(db, client_id, rule_keys=[(rule_id, siem_id, space)])
     # The GitLab issues about it, as a full sync asks about every issue still shown (#106).
     try:
         from app.services import gitlab_issues
         gitlab_issues.after_rule_sync(db, client_id, [(rule_id, siem_id, space)])
     except Exception:  # noqa: BLE001 - they keep what TIDE had
-        logger.warning("GitLab issues of rule %s not refreshed", rule_id, exc_info=True)
+        logger.warning("GitLab issues of rule %s not refreshed", rule_label(name, rule_id), exc_info=True)
     db.record_rule_history(
         rule_id=rule_id, siem_id=siem_id, space=space, client_id=client_id,
         action=action, actor_user_id=actor_user_id, actor_name=actor_name,

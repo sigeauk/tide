@@ -156,7 +156,7 @@ The bundled reference database (MITRE ATT&CK, NIST 800-53, the Sigma and Elastic
 
 A database ran out of memory.
 
-*What to do:* Give TIDE's container more memory, or do the work for fewer clients or rules at a time, then try again.
+*What to do:* Open Settings → Diagnostics → Memory. If the host has memory free, raise TIDE_DUCKDB_MEMORY_LIMIT in .env, leaving room for every open database, and recreate the container (docker compose up -d). Otherwise give the host more memory, or do the work for fewer clients or rules at a time, then try again.
 
 ## S: SIEMs
 

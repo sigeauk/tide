@@ -60,7 +60,14 @@
     });
 
     // Colour swatches (edit popover + Add SIEM form) write into the row's <input type="color">
-    // and show the pick in the swatch row itself.
+    // and show the pick in the swatch row itself. A colour picked by hand is the destination's own:
+    // it unticks Match its colour in Kibana (#132), whose swatches are dimmed while it is ticked.
+    function ownColor(row) {
+        var form = row.closest('form');
+        var box = form && form.querySelector('input[name="color_from_kibana"]');
+        if (box) box.checked = false;
+        row.classList.remove('client-siem-color-row--kibana');
+    }
     function pickColor(e, btn) {
         var row = btn.closest('.client-siem-color-row');
         if (!row) return;
@@ -68,13 +75,21 @@
         if (input) input.value = btn.dataset.color;
         row.querySelectorAll('.client-siem-swatch').forEach(function (s) { s.classList.remove('client-siem-swatch--selected'); });
         btn.classList.add('client-siem-swatch--selected');
+        ownColor(row);
     }
     document.addEventListener('input', function (e) {
         if (e.target.matches && e.target.matches('.client-siem-color-input')) {
             var row = e.target.closest('.client-siem-color-row');
-            if (row) row.querySelectorAll('.client-siem-swatch').forEach(function (s) { s.classList.remove('client-siem-swatch--selected'); });
+            if (row) {
+                row.querySelectorAll('.client-siem-swatch').forEach(function (s) { s.classList.remove('client-siem-swatch--selected'); });
+                ownColor(row);
+            }
         }
     });
+    function kibanaColor(e, box) {
+        var row = box.closest('form') && box.closest('form').querySelector('.client-siem-color-row');
+        if (row) row.classList.toggle('client-siem-color-row--kibana', box.checked);
+    }
 
     function validationMode(e, sel) {
         var grid = $('criticality-validation-grid');
@@ -99,6 +114,13 @@
         field.querySelectorAll('[data-space-label]').forEach(function (l) { l.hidden = l.dataset.spaceLabel !== (wazuh ? 'wazuh' : 'elastic'); });
         if (input) input.placeholder = wazuh ? '*' : 'default';
         if ($('add-siem-index-field')) $('add-siem-index-field').hidden = wazuh;
+        var kibanaBox = $('add-siem-kibana-color');
+        if (kibanaBox) {
+            kibanaBox.hidden = wazuh;   // a Wazuh manager has no Kibana space: its colour is the one picked
+            var follow = kibanaBox.querySelector('input[name="color_from_kibana"]');
+            var colorRow = sel.form && sel.form.querySelector('.client-siem-color-row');
+            if (colorRow && follow) colorRow.classList.toggle('client-siem-color-row--kibana', !wazuh && follow.checked);
+        }
         if (!picks || !siemId) {
             if (input) { input.setAttribute('list', ''); input.value = ''; }
             if (hint) hint.textContent = '';
@@ -161,6 +183,6 @@
     }
 
     TIDE.actions('clientDetail', { submitEdit: submitEdit, moveSystem: moveSystem });
-    TIDE.actions('clientSiems', { toggleEdit: toggleEdit, pickColor: pickColor, validationMode: validationMode, addSiem: addSiemChange });
+    TIDE.actions('clientSiems', { toggleEdit: toggleEdit, pickColor: pickColor, kibanaColor: kibanaColor, validationMode: validationMode, addSiem: addSiemChange });
     TIDE.actions('clientGitlab', { uses: gitlabUses });
 })();

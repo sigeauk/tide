@@ -15,6 +15,8 @@ from app.models.client import (
     UserClientAssignment,
 )
 
+from app.log import client_label, user_label
+
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/clients", tags=["clients"])
@@ -53,7 +55,7 @@ def create_client(data: ClientCreate, db: DbDep, user: RequireSuperadmin):
         create_tenant_db(client["id"], client["slug"], settings.data_dir, settings.db_path)
     except Exception as exc:  # pragma: no cover - provisioning best effort
         logger.error(
-            f"Tenant DB provisioning failed for {client['slug']} ({client['id']}): {exc}"
+            f"Tenant DB provisioning failed for client {client_label(client)} ({client['slug']}): {exc}"
         )
     logger.info(f"Client created: {client['name']} (slug={client['slug']}) by {user.username}")
     return client
@@ -186,7 +188,7 @@ def get_client_users(client_id: str, db: DbDep, user: ClientAdmin):
 def assign_user(client_id: str, data: UserClientAssignment, db: DbDep, user: ClientAdmin):
     """Assign a user to a client."""
     db.assign_user_to_client(data.user_id, client_id, is_default=data.is_default)
-    logger.info(f"User {data.user_id} assigned to client {client_id} by {user.username}")
+    logger.info(f"User {user_label(data.user_id)} assigned to client {client_label(client_id)} by {user.username}")
     audit_admin("client_membership", user, target_id=data.user_id, added=[client_id], removed=[])
     return {"ok": True}
 
@@ -195,7 +197,7 @@ def assign_user(client_id: str, data: UserClientAssignment, db: DbDep, user: Cli
 def remove_user(client_id: str, user_id: str, db: DbDep, user: ClientAdmin):
     """Remove a user from a client."""
     db.remove_user_from_client(user_id, client_id)
-    logger.info(f"User {user_id} removed from client {client_id} by {user.username}")
+    logger.info(f"User {user_label(user_id)} removed from client {client_label(client_id)} by {user.username}")
     audit_admin("client_membership", user, target_id=user_id, added=[], removed=[client_id])
     return {"ok": True}
 
@@ -221,7 +223,7 @@ def create_siem_config(client_id: str, data: SIEMConfigCreate, db: DbDep, user: 
         space_list=data.space_list,
         extra_config=data.extra_config,
     )
-    logger.info(f"SIEM config created for client {client_id}: {data.label} by {user.username}")
+    logger.info(f"SIEM config created for client {client_label(client_id)}: {data.label} by {user.username}")
     return config
 
 

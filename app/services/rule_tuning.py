@@ -21,6 +21,7 @@ from datetime import date, datetime, timedelta
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from app.services.search_query import SearchQuery
+from app.services.rule_facts import object_id_sql, ready as facts_ready   # this module has a ready() of its own
 
 Key = Tuple[str, str, str]          # (rule_id, siem_id, space)
 
@@ -360,7 +361,8 @@ def changes_since(conn, key: Key, since: datetime) -> List[Dict[str, Any]]:
 
 
 def _uuid(conn, key: Key) -> str:
-    row = conn.execute("SELECT json_extract_string(raw_data, '$.id') FROM detection_rules WHERE rule_id = ? "
+    facts_ready(conn)
+    row = conn.execute(f"SELECT {object_id_sql()} FROM detection_rules WHERE rule_id = ? "
                        "AND siem_id = ? AND space = ?", list(key)).fetchone()
     return (row[0] if row else "") or ""
 
@@ -609,9 +611,10 @@ def no_outcomes(conn, limits: Optional[Dict[str, int]] = None, now: Optional[dat
     if not (_has(conn, "rule_alert_counts") and _has(conn, "detection_rules")):
         return set()
     days, _least = window(limits)
+    facts_ready(conn)
     closed = {tuple(r) for r in conn.execute(
         "SELECT d.rule_id, d.siem_id, d.space FROM detection_rules d JOIN rule_alert_counts c ON c.siem_id = d.siem_id "
-        "AND c.space = d.space AND c.rule_uuid = json_extract_string(d.raw_data, '$.id') WHERE c.status = 'closed' "
+        f"AND c.space = d.space AND c.rule_uuid = {object_id_sql('d')} WHERE c.status = 'closed' "
         "AND c.day >= ? GROUP BY ALL", [rule_alerts.today() - timedelta(days=days - 1)]).fetchall()}
     return closed - set(outcomes(conn, closed, (now or datetime.now()) - timedelta(days=days))) if closed else set()
 
@@ -677,8 +680,9 @@ def totals(conn, scopes: Iterable[Tuple[str, str]], since: datetime,
                 out[o] = out.get(o, 0) + n
                 from_kibana.add((siem_id, space, uuid))
     if _has(conn, "rule_tuning_marks"):
+        facts_ready(conn)
         for siem_id, space, uuid, o, n in conn.execute(
-                "SELECT m.siem_id, m.space, json_extract_string(any_value(d.raw_data), '$.id'), m.outcome, sum(m.alerts) "
+                f"SELECT m.siem_id, m.space, any_value({object_id_sql('d')}), m.outcome, sum(m.alerts) "
                 "FROM rule_tuning_marks m LEFT JOIN detection_rules d ON d.rule_id = m.rule_id AND d.siem_id = m.siem_id "
                 "AND d.space = m.space WHERE m.recorded_at >= ? AND m.recorded_at <= ? AND EXISTS (SELECT 1 FROM "
                 "(SELECT unnest(?::VARCHAR[]) AS s, unnest(?::VARCHAR[]) AS sp) x WHERE x.s = m.siem_id AND x.sp = m.space) "

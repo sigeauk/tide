@@ -10,10 +10,9 @@ from typing import Optional
 from fastapi import APIRouter, File, Request, Form, UploadFile
 from fastapi.responses import HTMLResponse, Response
 
-from app.api.deps import (ActiveClient, DbDep, CurrentUser, RequireUser, RequireAdmin, admin_client_ids, can_manage_user,
+from app.api.deps import (ActiveClient, DbDep, RequireUser, RequireAdmin, admin_client_ids, can_manage_user,
                           require_client_member, require_manageable_user)
 from app.models.auth import User
-from app.services.database import SUPPORT_ROLE
 from app.services.log_context import audit_admin
 
 logger = logging.getLogger(__name__)
@@ -26,7 +25,7 @@ def _is_local_only_account(db_user: dict) -> bool:
 
 
 @router.get("", response_class=HTMLResponse)
-def get_settings_data(request: Request, db: DbDep, user: CurrentUser, client_id: ActiveClient):
+def get_settings_data(request: Request, db: DbDep, user: RequireAdmin, client_id: ActiveClient):
     """Get current app settings as JSON."""
     settings = db.get_all_settings(client_id=client_id)
     import json
@@ -34,7 +33,7 @@ def get_settings_data(request: Request, db: DbDep, user: CurrentUser, client_id:
 
 
 @router.post("/save", response_class=HTMLResponse)
-async def save_settings(request: Request, db: DbDep, user: CurrentUser, client_id: ActiveClient):
+async def save_settings(request: Request, db: DbDep, user: RequireAdmin, client_id: ActiveClient):
     """
     Save app settings from form submission.
     Returns a toast notification on success.
@@ -79,7 +78,7 @@ async def save_settings(request: Request, db: DbDep, user: CurrentUser, client_i
 
 
 @router.post("/rule-log/export", response_class=HTMLResponse)
-def trigger_rule_log_export(request: Request, db: DbDep, user: CurrentUser, client_id: ActiveClient):
+def trigger_rule_log_export(request: Request, db: DbDep, user: RequireAdmin, client_id: ActiveClient):
     """Manually trigger a rule log export.
 
     Honours the per-SIEM model (``siem_inventory.log_enabled`` /
@@ -125,10 +124,10 @@ def trigger_rule_log_export(request: Request, db: DbDep, user: CurrentUser, clie
         """)
 
 
-# ── External API Key management ──────────────────────────────────────────────
+# ── External API Key management (admins only, #133) ─────────────────────────
 
 def _may_manage_key(db, user, key: dict) -> bool:
-    """Whose API keys a user may see and revoke: a super admin every key; anyone else their own,
+    """Whose API keys an admin may see and revoke: a super admin every key; another admin their own,
     and those of users they may manage (deps.can_manage_user: every client of the owner is one
     they administer, and the owner isn't a Platform Admin). Keys with no owner: super admins only."""
     if user.is_superadmin:
@@ -143,7 +142,7 @@ def _may_manage_key(db, user, key: dict) -> bool:
 
 
 @router.get("/api-keys", response_class=HTMLResponse)
-def list_api_keys(request: Request, db: DbDep, user: RequireUser):
+def list_api_keys(request: Request, db: DbDep, user: RequireAdmin):
     """Return the API key list as an HTML partial: the keys this user may manage (_may_manage_key)."""
     is_admin = user.is_superadmin or bool(admin_client_ids(user))
     keys = [k for k in db.list_api_keys() if _may_manage_key(db, user, k)] if is_admin \
@@ -180,7 +179,7 @@ def list_api_keys(request: Request, db: DbDep, user: RequireUser):
 
 
 @router.post("/api-keys", response_class=HTMLResponse)
-async def create_api_key(request: Request, db: DbDep, user: RequireUser):
+async def create_api_key(request: Request, db: DbDep, user: RequireAdmin):
     """Create a new API key and return the raw key (shown once)."""
     form = await request.form()
     label = str(form.get("api_key_label", "")).strip()
@@ -201,7 +200,7 @@ async def create_api_key(request: Request, db: DbDep, user: RequireUser):
 
 
 @router.delete("/api-keys/{key_hash}", response_class=HTMLResponse)
-def revoke_api_key(request: Request, key_hash: str, db: DbDep, user: RequireUser):
+def revoke_api_key(request: Request, key_hash: str, db: DbDep, user: RequireAdmin):
     """Revoke (delete) an API key."""
     key = db.get_api_key(key_hash)
     if not key:
@@ -665,145 +664,3 @@ def delete_user(request: Request, user_id: str, db: DbDep,
     db.delete_user(user_id)
     audit_admin("user_delete", user, target_id=user_id, target_username=target.get("username"))
     return HTMLResponse(_render_user_table(db, client_id, user))
-
-
-# ── Permissions Management (ADMIN only) ─────────────────────────────────────
-
-def _render_permissions_table(db) -> str:
-    """Render the full permissions matrix as an HTML table."""
-    # Exclude ADMIN (always full access, to prevent lockouts) and SUPPORT (Diagnostics only; super admins manage it)
-    roles = [r for r in db.get_all_roles() if r["name"] not in ("ADMIN", SUPPORT_ROLE)]
-    resources = db.get_all_resources()
-    matrix = db.get_permissions_matrix()
-
-    # Build a lookup: (role_name, resource) -> {can_read, can_write}
-    lookup = {}
-    for entry in matrix:
-        lookup[(entry["role_name"], entry["resource"])] = {
-            "can_read": entry["can_read"],
-            "can_write": entry["can_write"],
-            "role_id": entry["role_id"],
-        }
-
-    if not roles or not resources:
-        return '<p class="text-muted fs-base">No permissions configured.</p>'
-
-    # Separate page and tab resources
-    page_resources = sorted([r for r in resources if r.startswith("page:")])
-    tab_resources = [r for r in resources if r.startswith("tab:")]
-
-    # Keep settings-tab order predictable with Profile first.
-    tab_order = [
-        "tab:profile",
-        "tab:classifications",
-        "tab:integrations",
-        "tab:logging",
-        "tab:sigma",
-        "tab:users",
-    ]
-    tab_resources = [res for res in tab_order if res in tab_resources] + [res for res in tab_resources if res not in tab_order]
-
-    def _resource_label(res: str) -> str:
-        """Human-readable label for a resource."""
-        parts = res.split(":", 1)
-        name = parts[1] if len(parts) > 1 else res
-        return name.replace("_", " ").title()
-
-    def _resource_type_badge(res: str) -> str:
-        if res.startswith("page:"):
-            return '<span class="badge badge-info fs-2xs">Page</span>'
-        return '<span class="badge badge-secondary fs-2xs">Tab</span>'
-
-    def _build_rows(resource_list: list) -> str:
-        rows = ""
-        for res in resource_list:
-            rows += f'<tr><td>{_resource_type_badge(res)} {_resource_label(res)}</td>'
-            for role in roles:
-                key = (role["name"], res)
-                perm = lookup.get(key, {"can_read": False, "can_write": False, "role_id": role["id"]})
-                role_id = role["id"]
-                r_checked = "checked" if perm["can_read"] else ""
-                w_checked = "checked" if perm["can_write"] else ""
-                rows += f'''<td class="text-center">
-                    <div class="flex gap-sm justify-center items-center">
-                        <label class="role-checkbox" title="Read">
-                            <input type="checkbox" name="perm" {r_checked}
-                                hx-post="/api/settings/permissions"
-                                hx-vals='{{"role_id":"{role_id}","resource":"{res}","access":"read","state":"{("off" if r_checked else "on")}"}}'
-                                hx-target="#permissions-matrix"
-                                hx-swap="innerHTML"> R
-                        </label>
-                        <label class="role-checkbox" title="Write">
-                            <input type="checkbox" name="perm" {w_checked}
-                                hx-post="/api/settings/permissions"
-                                hx-vals='{{"role_id":"{role_id}","resource":"{res}","access":"write","state":"{("off" if w_checked else "on")}"}}'
-                                hx-target="#permissions-matrix"
-                                hx-swap="innerHTML"> W
-                        </label>
-                    </div>
-                </td>'''
-            rows += '</tr>'
-        return rows
-
-    role_headers = "".join(f'<th class="text-center">{r["name"]}</th>' for r in roles)
-
-    html = f'''
-    <table class="mapping-table">
-        <thead><tr><th>Resource</th>{role_headers}</tr></thead>
-        <tbody>
-            <tr><td colspan="{len(roles) + 1}" class="role-matrix-group">Pages</td></tr>
-            {_build_rows(page_resources)}
-            <tr><td colspan="{len(roles) + 1}" class="role-matrix-group">Settings Tabs</td></tr>
-            {_build_rows(tab_resources)}
-        </tbody>
-    </table>'''
-    return html
-
-
-@router.get("/permissions", response_class=HTMLResponse)
-def get_permissions(request: Request, db: DbDep, user: RequireAdmin):
-    """Return permissions matrix as HTML partial (ADMIN only)."""
-    return HTMLResponse(_render_permissions_table(db))
-
-
-@router.post("/permissions", response_class=HTMLResponse)
-async def update_permission(request: Request, db: DbDep, user: RequireAdmin):
-    """Toggle a single permission (ADMIN only)."""
-    form = await request.form()
-    role_id = str(form.get("role_id", ""))
-    resource = str(form.get("resource", ""))
-    access = str(form.get("access", ""))  # 'read' or 'write'
-    state = str(form.get("state", ""))    # 'on' or 'off'
-
-    if not role_id or not resource or access not in ("read", "write"):
-        return HTMLResponse(_render_permissions_table(db))
-
-    # Block edits to ADMIN role – admins always have full access
-    with db.get_shared_connection() as conn:
-        admin_check = conn.execute(
-            "SELECT name FROM roles WHERE id = ?", [role_id]
-        ).fetchone()
-    if admin_check and admin_check[0] in ("ADMIN", SUPPORT_ROLE):
-        return HTMLResponse(_render_permissions_table(db))
-
-    # Get current permission
-    current = db.check_permission([], resource)  # need role-specific lookup
-    # Direct DB lookup for this specific role+resource
-    with db.get_shared_connection() as conn:
-        row = conn.execute(
-            "SELECT can_read, can_write FROM role_permissions WHERE role_id = ? AND resource = ?",
-            [role_id, resource],
-        ).fetchone()
-    cur_read = row[0] if row else False
-    cur_write = row[1] if row else False
-
-    new_val = state == "on"
-    if access == "read":
-        db.set_permission(role_id, resource, new_val, cur_write)
-    else:
-        db.set_permission(role_id, resource, cur_read, new_val)
-    audit_admin("permission_change", user, role=admin_check[0] if admin_check else role_id, resource=resource,
-                access=access, on=new_val, client=None)
-
-    return HTMLResponse(_render_permissions_table(db))
-

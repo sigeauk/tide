@@ -1,0 +1,50 @@
+{#
+  A scenario and its questions as a player's Simulation page and the Simulations page's Answers tab
+  both draw them, so the two look the same.
+
+  part_card: a scenario's card (.sim-card): its title (part_head), then, when it was just shown to a
+  player (``fresh``), a note saying so, and its story with the table of its data, as the guide draws one.
+
+  part_head: a scenario's title, with its number of questions. Where more than one scenario is shown
+  (``foldable``) it folds the scenario, as a page section's title does (window_ui.section_title); on a
+  player's page the second scenario to arrive while it is open sends the first one's title again
+  (``oob``), so it folds too and its questions stay as they are.
+
+  question_head: a question's card's head (the <summary> of a details.sim-q): its number and text, its
+  points on the right; it folds the question.
+#}
+{% from "macros/icons.html" import icon %}
+{% macro part_card(s, part, foldable, story='', fresh=false) -%}
+<div class="card card-padded-sm sim-card">
+    {{ part_head(s, part, foldable) }}
+    {% if story or fresh %}
+    <div class="sys-section__body">
+        {% if fresh %}<p class="rm-note rm-note--info">{{ icon('bell', '13') }} New: its questions were just added to the simulation.</p>{% endif %}
+        {% if story %}<div class="sim-story doc-markdown">{{ story | md }}</div>{% endif %}
+    </div>
+    {% endif %}
+</div>
+{%- endmacro %}
+
+{% macro part_head(s, part, foldable, oob=false) -%}
+{% set label = part.scenario.label %}
+<div class="sys-section__head" id="sim-part-head-{{ s.id }}-{{ part.scenario.id }}"{% if oob %} hx-swap-oob="true"{% endif %}>
+    <h3 class="sys-section__title sim-card__title">
+        {%- if foldable %}
+        <button type="button" class="sys-section__toggle" data-rm-collapse aria-expanded="true" title="Collapse or expand {{ label }}">
+            <span class="sys-section__chev" aria-hidden="true">{{ icon('chevron-down', '16') }}</span>{{ icon('file-text', '16') }} {{ label }} <span class="rm-fold__count">{{ part.questions | length }}</span>
+        </button>
+        {%- else %}
+        {{ icon('file-text', '16') }} {{ label }} <span class="rm-fold__count">{{ part.questions | length }}</span>
+        {%- endif %}
+    </h3>
+</div>
+{%- endmacro %}
+
+{% macro question_head(q) -%}
+<summary class="sim-q__text">
+    <span class="sim-q__chev" aria-hidden="true">{{ icon('chevron-down', '16') }}</span>
+    <span class="sim-q__prompt"><strong>{{ q.n }}.</strong> {{ q.text | md }}</span>
+    <span class="badge badge-neutral">{{ q.points }} points</span>
+</summary>
+{%- endmacro %}

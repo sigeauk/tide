@@ -112,7 +112,8 @@
     </section>
 </div>
 
-{% if not must_change and (not user or user.can_read('page:settings')) %}
+{# API keys are an admin's (#133): an admin of the active client, or a super admin. #}
+{% if not must_change and (not user or user.is_admin()) %}
 <div class="profile-api-keys">
     <div class="preference-card">
         <div class="preference-header">

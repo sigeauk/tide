@@ -174,6 +174,65 @@
     </div>
 </details>
 
+{% if full and memory %}
+<details data-fold="memory" class="mgmt-section" open>
+    <summary class="mgmt-section__summary">
+        {{ icon('cpu', '18') }}
+        <span class="mgmt-section__title">Memory</span>
+        <span class="mgmt-section__hint">This host, TIDE, and each open database against its limit</span>
+    </summary>
+    <div class="mgmt-section__body">
+        <p class="text-secondary diag-intro">Each open database may hold up to its limit in memory before DuckDB stops a request with an out-of-memory error ({{ code_link(memory.code) }}). Every open database has a limit of its own, so the host needs room for all of them beside TIDE itself. The limit is TIDE_DUCKDB_MEMORY_LIMIT in <code>.env</code>{{ ', set to ' ~ memory.limit if memory.limit_set else ', not set, so ' ~ memory.limit }}; it takes effect when the container is recreated.</p>
+        <div class="diag-table-wrap diag-section__table"><table class="diag-table">
+            <thead><tr><th>CPUs</th><th>Host memory</th><th>Free</th><th>TIDE uses</th><th>Database limit</th><th>Out-of-memory errors, last 24 h</th><th>Checkpoints put off, last 24 h</th></tr></thead>
+            <tbody><tr>
+                <td>{{ memory.cpus or '—' }}</td>
+                <td>{{ size(memory.total) }}</td>
+                <td>{{ size(memory.available) }}</td>
+                <td>{{ size(memory.tide) }}</td>
+                <td>{{ memory.limit }} each</td>
+                <td class="{{ 'text-danger' if memory.out_of_memory }}">{{ memory.out_of_memory }}</td>
+                <td title="DuckDB puts a checkpoint off while another query is still open on the database; the rows are saved all the same, and it checkpoints at a later save.">{{ '—' if memory.checkpoints_put_off is none else memory.checkpoints_put_off }}</td>
+            </tr></tbody>
+        </table></div>
+        <p class="text-secondary diag-intro">Since TIDE started, it has closed {{ '{:,}'.format(memory.results_closed) }} result{{ '' if memory.results_closed == 1 else 's' }} a request hadn't finished reading, and rolled back <span class="{{ 'text-danger' if memory.transactions_rolled_back }}">{{ '{:,}'.format(memory.transactions_rolled_back) }} transaction{{ '' if memory.transactions_rolled_back == 1 else 's' }}</span> a request left open. The first is routine; the second should stay at 0, and the log names what left one.</p>
+        {% if memory.databases %}
+        <div class="diag-table-wrap diag-section__table"><table class="diag-table">
+            <thead><tr><th>Database</th><th>File</th><th>Holds in memory</th><th>Its limit</th><th>Temporary files</th><th>File size</th><th>WAL</th></tr></thead>
+            <tbody>
+            {% for d in memory.databases %}
+            <tr>
+                <td>{{ d.name }}</td>
+                <td><code>{{ d.file }}</code></td>
+                <td>{{ size(d.used) }}</td>
+                <td>{{ d.limit or '—' }}</td>
+                <td>{{ size(d.temporary) }}</td>
+                <td>{{ size(d.size) }}</td>
+                <td>{{ size(d.wal) }}</td>
+            </tr>
+            {% endfor %}
+            </tbody>
+        </table></div>
+        <p class="text-secondary diag-intro">What each open database holds most of. A sync writes a row for each rule's alerts on each day, so a client whose rules alert every day holds many thousands; a table that keeps growing is what makes a sync, a save or a backup slow. A client's database is open while the client is in use: open one of its pages, or sync it, to see it here.</p>
+        <div class="diag-table-wrap diag-section__table"><table class="diag-table">
+            <thead><tr><th>Database</th><th>Rows in all</th><th>Largest tables (rows)</th></tr></thead>
+            <tbody>
+            {% for d in memory.databases %}
+            <tr>
+                <td>{{ d.name }}</td>
+                <td class="diag-nowrap">{{ '—' if d.rows is none else '{:,}'.format(d.rows) }}</td>
+                <td>{% for t in d.tables %}<code>{{ t.name }}</code> {{ '{:,}'.format(t.rows) }}{{ ' · ' if not loop.last }}{% else %}<span class="text-secondary">{{ 'No rows yet' if d.rows == 0 else '—' }}</span>{% endfor %}</td>
+            </tr>
+            {% endfor %}
+            </tbody>
+        </table></div>
+        {% else %}
+        <p class="rm-empty">No database is open now.</p>
+        {% endif %}
+    </div>
+</details>
+{% endif %}
+
 <details data-fold="sync" class="mgmt-section" open>
     <summary class="mgmt-section__summary">
         {{ icon('refresh-cw', '18') }}
@@ -181,7 +240,7 @@
         <span class="mgmt-section__hint">The last 90 days, with Retry</span>
     </summary>
     <div class="mgmt-section__body">
-        <p class="text-secondary diag-intro">Rule and Threat Landscape syncs{{ '' if full else ' for ' ~ clients[0].name }}, newest first, kept for 90 days. A sync still running when TIDE restarted shows as interrupted. Retry runs a rule sync of the client you have selected again, over the same destinations.</p>
+        <p class="text-secondary diag-intro">Rule and Threat Landscape syncs{{ '' if full else ' for ' ~ clients[0].name }}, newest first, kept for 90 days. A sync still running when TIDE restarted shows as interrupted. A rule sync's time opens its steps: what each asked Kibana or Elasticsearch, or worked out itself, and how long it took. Retry runs a rule sync of the client you have selected again, over the same destinations.</p>
         {% if sync_runs %}
         <div class="diag-table-wrap diag-section__table diag-table-wrap--scroll"><table class="diag-table">
             <thead><tr><th>Started</th><th>Client</th><th>What</th><th>Started by</th><th>Result</th><th>Count</th><th>Took</th><th>Code</th><th>Why</th><th></th></tr></thead>
@@ -194,7 +253,8 @@
                 <td>{{ 'scheduled' if r.trigger == 'scheduled' else (r.actor or '—') }}</td>
                 <td>{{ sync_state(r) }}</td>
                 <td>{{ r.total_count if r.status in ('success', 'partial') else '—' }}</td>
-                <td class="diag-nowrap">{{ sync_took(r) }}</td>
+                <td class="diag-nowrap">{% if r.detail.steps %}<button name="Sync Steps" type="button" class="rm-item__open" title="Each step of this sync and how long it took"
+                        hx-get="/api/diagnostics/sync-runs/{{ r.id }}/steps" hx-target="#modal-container" hx-swap="innerHTML" hx-include="unset">{{ sync_took(r) }}</button>{% else %}{{ sync_took(r) }}{% endif %}</td>
                 <td class="diag-nowrap">{{ code_link(r.error_code) if r.error_code else '' }}</td>
                 <td>{{ r.error or '' }}{% set steps = sync_steps_failed(r) %}{% if steps %}{{ ' ' if r.error }}{{ steps }}{% endif %}</td>
                 <td class="diag-nowrap">{% if r.client_id == active_client_id %}{{ sync_retry(r, target='closest td', swap='innerHTML') }}{% endif %}</td>

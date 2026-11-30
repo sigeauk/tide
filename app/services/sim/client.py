@@ -32,6 +32,7 @@ from datetime import date, datetime, timedelta
 from typing import Optional
 
 from app.services.sim import packs, rules
+from app.log import rule_label
 
 logger = logging.getLogger(__name__)
 
@@ -102,7 +103,8 @@ def _record_origins(store, sim_id: str, siem_id: str, space: str, scenarios: lis
         for sp in specs:
             if not rule_origins.record_for_client(store.db, store.client_id, (sp.kibana_id, siem_id, space), "elastic",
                                                   sp.rule_id, "deployed", actor or rules.AUTHOR):
-                logger.warning("Simulation %s: no origin recorded for Elastic's rule %s", sim_id, sp.rule_id)
+                logger.warning("Simulation %s: no origin recorded for Elastic's rule %s", sim_id,
+                               rule_label(sp.name, sp.rule_id))
 
 
 def _forget_origins(store, siem_id: str, space: str) -> None:
@@ -116,10 +118,11 @@ def _forget_origins(store, siem_id: str, space: str) -> None:
 
 # ── Set up ─────────────────────────────────────────────────────────────────────────────────────
 
-def set_up(store, sim_id: str, siem_id: str, space: str, namespace: str, sc: packs.Scenario,
+def set_up(store, sim_id: str, siem_id: str, space: str, index_pattern: str, sc: packs.Scenario,
            actor: Optional[str], *, rules: bool, tide: bool, made: set, in_space: set) -> None:
     """One scenario's part in the client's TIDE, once its rules are in the space. Links the space to
-    the client, if no scenario has yet, and syncs it. With ``rules`` (its rules were just made, ids
+    the client, if no scenario has yet, its default index the simulation's data streams
+    (``index_pattern``), and syncs it. With ``rules`` (its rules were just made, ids
     ``made``): records the origins of Elastic's, and maps them onto the systems an earlier set-up made
     for it. With ``tide``: makes its baseline, systems and threat actor, mapping its rules in the space
     (``in_space``, every rule there by its id, one another scenario brought among them)."""
@@ -128,8 +131,9 @@ def set_up(store, sim_id: str, siem_id: str, space: str, namespace: str, sc: pac
     if not _linked(store, sim_id):
         name = f"Simulation {sim_id}"
         try:
+            # It takes its space's colour in Kibana (#132), at the sync just below.
             store.db.link_client_siem(store.client_id, siem_id, name=name, space=space,
-                                      default_index=f"logs-*-{namespace}")
+                                      default_index=index_pattern, color_from_kibana=True)
             _record(store, sim_id, DESTINATION, f"{siem_id}|{space}", name)
         except Exception as exc:  # noqa: BLE001 - recorded and shown; the replay goes on
             problem(store, sim_id, "Could not link its space to the client", exc)

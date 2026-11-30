@@ -95,7 +95,7 @@ Actions that need more from you (creating, importing, exporting) open a **dialog
 
 ## Home
 
-**Home** opens when you sign in. It lists what needs attention on the client you are working on, as of its last sync, in five sections. Each shows its first five, with a link to the rest:
+**Home** opens when you sign in. It lists what needs attention on the client you are working on, as of its last sync, in five sections. Each shows its first three, with a link to the rest:
 
 - **Rule Monitoring:** how many rules need action, by their worst problem (errors, warnings, info), how many began and how many were fixed in the last 7 days, and the kinds of problem, errors first. Click one to open [Rule Monitoring](RULES.md#rule-monitoring) on it.
 - **Rules to tune:** the first rules [Rule Tuning](RULES.md#rule-tuning) lists, costliest first: the alerts a day that don't need action, or all of a rule's alerts a day until enough of them are judged. Each says why, and *New* when it began in the last 7 days. Click a rule to open it.
@@ -105,20 +105,31 @@ Actions that need more from you (creating, importing, exporting) open a **dialog
 
 You see only the sections for pages your role allows. Click a section's title to fold it away; TIDE remembers it in this browser.
 
+Home is a dashboard: the client's **Home** dashboard, one of the two every client comes with (see [Dashboards](#dashboards)). Whoever can edit dashboards can change what Home shows for everyone on the client: on Home, choose **⋮ › Edit dashboard**, then resize or reorder its lists, or add figures from other pages. Home can also be another dashboard, for you alone: see [Make a dashboard your Home](#make-a-dashboard-your-home).
+
 ## Dashboards
 
-The **Dashboard** page shows the figures you choose, from across TIDE. A client can have several dashboards: pick one from the list beside the page title. You see the one you opened last, or the client's default.
+The **Dashboard** page shows the figures you choose, from across TIDE. A client can have several dashboards: pick one from the list beside the page title. Every client comes with two: **Overview**, its default, and **Home**, which is what [Home](#home) shows. You see the one you opened last, or the client's default.
 
 If you can edit the Dashboard (Admins and Analysts can, by default):
 
-1. Choose **⋮ › Edit dashboard**.
-2. Give the dashboard a **Name**, then add sections: a page's figures (Rule Health, Rule Monitoring, a system, Threat Landscape, Baselines, Asset Inventory, CVE Overview), the state of connected services and built-in data, a **Title** or a **Text block**.
-3. For each section, tick which figures it shows and set its filters. A Rule Health section is filtered like the Rule Health page: by SIEM, status, state, score, validation date and search. A Rule Monitoring section is filtered like its page: by SIEM, kind, severity, who fixes, issue, whether disabled rules count, and search.
+1. Choose **⋮ › Edit dashboard**. The cards look as they will when saved, each with its tools at the top right and a corner to resize it at the bottom right.
+2. Give the dashboard a **Name**, then use **Add** to add sections: a page's figures (Rule Health, Rule Monitoring, a system, Threat Landscape, Baselines, Asset Inventory, CVE Overview), the state of connected services and built-in data, a **Title** or a **Text block**. **Add** also has each of Home's lists, named for it (**Home: *Rule Monitoring***, **Home: *Rules to tune***, **Home: *Known gaps to review***, **Home: *Validations lapsing***, **Home: *GitLab issues***): a list shows on the dashboard what it shows on [Home](#home), half the page wide to begin with.
+3. Click a section, or the cog at its top right, to choose what it shows. Its options open in a panel beside the page, so the layout stays in view: **Name and icon**, which figures it shows (**Cards**), and its filters. The section follows them as you change them; **Esc** closes the panel. A list, **Connected Services** and **Built-in data** also have **Layout**: what they do with a height you give them. **Scroll** scrolls inside it; **Fit** shows what fits and counts the rest. A list set to **Scroll** also has **Items shown**: how many of its rows it shows, three unless you change it, however tall the card is, with the rest counted. A Rule Health section is filtered like the Rule Health page: by SIEM, status, state, score, validation date and search. A Rule Monitoring section is filtered like its page: by SIEM, kind, severity, who fixes, issue, whether disabled rules count, and search.
 4. To see how a section's figures have changed, choose **Compare with**: **Yesterday**, **7 days ago**, **30 days ago** or **90 days ago**. Each figure that can show a change then says how much it has gone up or down since the end of that day: green when that is better, red when worse. Hover over the figure to see what it was then. A Rule Health section shows the change in **Total rules**, **Enabled** and **Avg quality**, when it has no filter other than SIEM; a rule counts from the day it was created in Kibana. Its **Validated** instead says how many rules were validated in that time and how many lapsed, such as "26 validated · 26 lapsed in 30 days": a rule validated again while still in policy counts as validated, and one lapses when its last validation goes past the client's period for its severity, so it is due. Kept up, the two match and Validated stays as it was. A system's section shows the change in each of its cards but **Effective** (for a system with Wazuh devices, **Vulnerabilities** and **Hardening** too, from TIDE's 7.0 upgrade on), and a Baselines section in **Rules mapped**, **Uncovered** and **Fully covered**; TIDE has the history for these from its 6.0 upgrade on. A Rule Monitoring section instead shows how many began and how many were fixed in that time, on **Rules needing action**, **Errors**, **Warnings** and **Things to fix**, such as "12 new · 30 fixed in 30 days", when it has no **Search**. What TIDE found the first time it looked at a SIEM was there already, so it isn't counted as new; TIDE has the history for this from its 6.3.2 upgrade on, and the 14 days before. Avg quality shows no change from before most of its rules were scored the way TIDE scores them now.
-5. Arrange the sections: drag them, use their arrows or the arrow keys, and make them **Narrower** or **Wider** to sit side by side. Click a section's icon to choose another.
+5. Arrange the cards. To move one, drag the handle at its top right, or use the arrow keys on it. To resize one, drag its bottom-right corner: sideways for any width, in twelfths of the page, so cards sit side by side; up or down for a height of its own. A text block scrolls inside its height, and so does a list, Connected Services or Built-in data unless its **Layout** is **Fit**; a section's figures grow to fill it, and it is never shorter than they need. Its size shows beside the corner as you drag. A card never given a height is as tall as what it shows, and a double-click on the corner gives it that back. The corner works from the keyboard too: the arrow keys change the width and the height, and **Delete** gives the card its own height back. Cards keep their order, across the page and then down, and each sits in the first space it fits, so cards need not be the same height: a short card beside a tall one leaves room beneath it for the next. To put a card in such a space, drag it there.
 6. Click **Save**, or **Cancel** to leave it as it was.
 
-The **⋮** menu beside the dashboard also makes a **New dashboard**, **Duplicate**s this one, **Set as default** for everyone on the client, or **Delete**s it (other than the default). Figures are worked out each time a dashboard opens, and clicking one opens its page with the same filters.
+The **⋮** menu beside the dashboard also makes a **New dashboard**, **Duplicate**s this one, **Set as default** for everyone on the client, or **Delete**s it (other than the default and Home). Figures are worked out each time a dashboard opens, and clicking one opens its page with the same filters.
+
+### Make a dashboard your Home
+
+Home shows the client's **Home** dashboard to everyone who hasn't chosen another. Anyone who can open a dashboard can make it their own Home on that client, whether or not they can edit it:
+
+1. Open the dashboard and choose **⋮ › Set as my Home**. TIDE takes you to Home, which now shows that dashboard.
+2. To go back, choose **⋮ › Use the client's Home**, on Home or on the dashboard.
+
+Only your own Home changes, and only on the client you are working on: everyone else's stays as it was. The list of dashboards marks yours *Home*. If the dashboard is deleted, your Home is the client's again. To keep Home's lists on a dashboard of your own, add them to it first.
 
 ## Your profile
 

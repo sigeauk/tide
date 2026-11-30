@@ -3,11 +3,18 @@
 below).
 
 An index pattern can match indexes and still leave a rule blind: the source behind it stopped sending,
-so the rule finds nothing and nothing reports an error. At each sync TIDE asks each SIEM for the newest
-event of every index pattern its rules search, by each timestamp field they search by (``@timestamp``,
-or a rule's timestamp override), with one ``_msearch`` (``elastic_helper.fetch_newest_events``). The
-answer is kept per (SIEM, pattern, field) in the shared database, as the field catalogue keeps mappings:
+so the rule finds nothing and nothing reports an error. A sync asks each SIEM for the newest event of
+the index patterns its rules search, by each timestamp field they search by (``@timestamp``, or a
+rule's timestamp override), with one ``_msearch`` (``elastic_helper.fetch_newest_events``). The answer
+is kept per (SIEM, pattern, field) in the shared database, as the field catalogue keeps mappings:
 indexes belong to the SIEM, not to a space or a client.
+
+A full sync asks again only where the answer could have changed a verdict since (``DataFreshness.due``):
+where the last answer wasn't an event, or its newest event is half of ``recent_span`` old (the client's
+window, at most the days the fields-with-data check looks back). A source still sending is asked about
+a few times a day instead of at every sync, and one that stops is asked at every sync from half its
+window on, so it is called quiet at the first sync after its window, as it always was. On a busy SIEM
+these searches can be most of a sync.
 
 A pattern is quiet when its newest event was longer before TIDE looked than the client expects new data:
 every ``DEFAULT_HOURS`` unless the client sets its own (``clients.data_window_hours``), or the pattern
@@ -21,6 +28,9 @@ import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+
+from app.log import siem_label
+from app.services import many_rows
 
 logger = logging.getLogger(__name__)
 
@@ -67,7 +77,7 @@ class _Asker:
                 failed.append((item, str(value or "")[:300]))
         if failed:
             logger.warning("Could not %s: %d of %d searches on SIEM %s failed, first %s: %s",
-                           self.doing, len(failed), len(items), self.siem_id, failed[0][0], failed[0][1])
+                           self.doing, len(failed), len(items), siem_label(self.siem_id), failed[0][0], failed[0][1])
         if failed and not answered:
             self.error = RuntimeError(f"Could not {self.doing}: {failed[0][1]}")
         return answered, failed
@@ -78,21 +88,51 @@ class _Asker:
         try:
             store(*args)
         except Exception as exc:   # noqa: BLE001 - reported as a failed step of the sync
-            logger.warning("Could not save what was found (%s) on SIEM %s", self.doing, self.siem_id, exc_info=True)
+            logger.warning("Could not save what was found (%s) on SIEM %s", self.doing, siem_label(self.siem_id),
+                           exc_info=True)
             self.error = exc
 
 
 class DataFreshness(_Asker):
-    """The newest events of one SIEM's index patterns."""
+    """The newest events of one SIEM's index patterns. ``hours_for`` (``client_hours``): how often the
+    client expects new data in each pattern, so only what is ``due`` is asked again; without it, or
+    with ``force`` (a full mapping sync), everything is."""
     doing = "read the newest events of any index pattern"
 
-    def ensure(self, wanted: Dict[str, Iterable[str]], fetch: Fetcher) -> Dict[str, int]:
-        """Ask for the newest event of each pattern by each of its fields (``wanted``), and keep the
-        answers. A search that fails keeps the pattern's last answer, noting the error."""
-        from app.services.database import utc_to_local
+    def __init__(self, db: Any, siem_id: str, hours_for: Optional[Callable[[str], int]] = None, force: bool = False):
+        super().__init__(db, siem_id)
+        self.hours_for, self.force = hours_for, force
+        self._plan: Optional[Tuple[List[Item], List[Item]]] = None
+
+    def due(self, entry: Optional[Entry], pattern: str, now: datetime) -> bool:
+        """Whether a (pattern, field) is asked again: when its last answer wasn't an event, or its newest
+        event is half of ``recent_span`` old, so no verdict read from it can have changed unseen."""
+        if self.force or self.hours_for is None or entry is None or entry.status != OK or not entry.newest_at:
+            return True
+        return now - entry.newest_at >= recent_span(self.hours_for(pattern)) / 2
+
+    def asks(self, wanted: Dict[str, Iterable[str]]) -> List[Item]:
+        """The searches ``ensure`` makes for ``wanted``, in the order it makes them (so a sync can start
+        them ahead: elastic_helper._ahead): those ``due``."""
         items = sorted({(p, f) for p, fields in wanted.items() if p for f in fields if f})
+        todo = items
+        if items and not self.force and self.hours_for is not None:
+            known, now = self.entries({p for p, _f in items}), datetime.now()
+            todo = [i for i in items if self.due(known.get(i), i[0], now)]
+        self._plan = (items, todo)
+        return todo
+
+    def ensure(self, wanted: Dict[str, Iterable[str]], fetch: Fetcher) -> Dict[str, int]:
+        """Ask for the newest event of each pattern by each of its fields (``wanted``) that is due, and keep
+        the answers; the rest keep theirs (``cached``). A search that fails keeps the pattern's last
+        answer, noting the error. What ``asks`` planned for the same ``wanted`` is what is asked."""
+        from app.services.database import utc_to_local
+        everything = sorted({(p, f) for p, fields in wanted.items() if p for f in fields if f})
+        items = self._plan[1] if self._plan and self._plan[0] == everything else self.asks(wanted)
+        self._plan = None
+        stats = {"searches": len(everything), "cached": len(everything) - len(items), "checked": 0, "failed": 0}
         if not items:
-            return {"searches": 0, "checked": 0, "failed": 0}
+            return stats
         answered, failed = self._ask(items, fetch, (OK, NO_EVENTS, NO_INDICES))
         now = datetime.now()
         rows = []
@@ -101,17 +141,15 @@ class DataFreshness(_Asker):
             rows.append((pattern, field, status, newest))
             self._entries[(pattern, field)] = Entry(status, newest, now)
         self._save(self._store, rows, [(p, f, why) for (p, f), why in failed], now)
-        return {"searches": len(items), "checked": len(answered), "failed": len(failed)}
+        return {**stats, "checked": len(answered), "failed": len(failed)}
 
     def _store(self, answered, failed, now: datetime) -> None:
         with self.db.get_shared_connection() as conn:
-            if answered:
-                conn.executemany(
-                    "INSERT INTO siem_data_freshness (siem_id, pattern, field, status, newest_at, checked_at, last_error) "
-                    "VALUES (?, ?, ?, ?, ?, ?, NULL) ON CONFLICT (siem_id, pattern, field) DO UPDATE SET "
-                    "status = EXCLUDED.status, newest_at = EXCLUDED.newest_at, checked_at = EXCLUDED.checked_at, "
-                    "last_error = NULL",
-                    [[self.siem_id, p, f, s, n, now] for p, f, s, n in answered])
+            many_rows.insert(
+                conn, "INSERT INTO siem_data_freshness (siem_id, pattern, field, status, newest_at, checked_at, last_error)",
+                [[self.siem_id, p, f, s, n, now] for p, f, s, n in answered], group="(?, ?, ?, ?, ?, ?, NULL)",
+                tail="ON CONFLICT (siem_id, pattern, field) DO UPDATE SET status = EXCLUDED.status, "
+                     "newest_at = EXCLUDED.newest_at, checked_at = EXCLUDED.checked_at, last_error = NULL")
             if failed:
                 conn.executemany("UPDATE siem_data_freshness SET last_error = ? WHERE siem_id = ? AND pattern = ? AND field = ?",
                                  [[e, self.siem_id, p, f] for p, f, e in failed])
@@ -143,6 +181,35 @@ def default_hours(db: Any, client_id: Optional[str]) -> int:
     except Exception:   # noqa: BLE001 - before the column exists
         return DEFAULT_HOURS
     return int(row[0]) if row and row[0] else DEFAULT_HOURS
+
+
+def window_of(own: Dict[Tuple[str, str], Dict[str, Any]], default: int, siem_id: str, pattern: str) -> int:
+    """How often new data is expected in one SIEM's index pattern, in hours: its own window (``own``,
+    from ``windows``), else the client's (``default``)."""
+    mine = own.get((siem_id, pattern))
+    return mine["hours"] if mine else default
+
+
+def client_hours(db: Any, client_id: Optional[str], siem_id: str) -> Optional[Callable[[str], int]]:
+    """``window_of`` for the client's patterns on one SIEM, read once, for a sync in the client's tenant
+    context; None when its windows can't be read (then every pattern is asked about)."""
+    default = default_hours(db, client_id)
+    try:
+        with db.get_connection() as conn:
+            own = windows(conn)
+    except Exception:   # noqa: BLE001 - asking about everything is what a sync always did
+        logger.warning("Could not read the client's data windows; asking for every newest event", exc_info=True)
+        return None
+    return lambda pattern: window_of(own, default, siem_id, pattern)
+
+
+def recent_span(hours: int) -> timedelta:
+    """How long a newest event stays recent for every verdict read from it: the window (``quiet``), but
+    no more than the days the fields-with-data check looks back (``recent_events``), which alone applies
+    to a pattern with no new data expected."""
+    from app.elastic_helper import FIELD_DATA_DAYS
+    longest = timedelta(days=FIELD_DATA_DAYS)
+    return longest if hours == NOT_EXPECTED else min(timedelta(hours=hours), longest)
 
 
 def hours_text(hours: int) -> str:
@@ -270,12 +337,11 @@ class FieldData(_Asker):
 
     def _store(self, answered, failed, now: datetime) -> None:
         with self.db.get_shared_connection() as conn:
-            if answered:
-                conn.executemany(
-                    "INSERT INTO siem_field_data (siem_id, pattern, ts_field, field, status, checked_at, last_error) "
-                    "VALUES (?, ?, ?, ?, ?, ?, NULL) ON CONFLICT (siem_id, pattern, ts_field, field) DO UPDATE SET "
-                    "status = EXCLUDED.status, checked_at = EXCLUDED.checked_at, last_error = NULL",
-                    [[self.siem_id, p, t, f, s, now] for p, t, f, s in answered])
+            many_rows.insert(
+                conn, "INSERT INTO siem_field_data (siem_id, pattern, ts_field, field, status, checked_at, last_error)",
+                [[self.siem_id, p, t, f, s, now] for p, t, f, s in answered], group="(?, ?, ?, ?, ?, ?, NULL)",
+                tail="ON CONFLICT (siem_id, pattern, ts_field, field) DO UPDATE SET status = EXCLUDED.status, "
+                     "checked_at = EXCLUDED.checked_at, last_error = NULL")
             if failed:
                 conn.executemany("UPDATE siem_field_data SET last_error = ? WHERE siem_id = ? AND pattern = ? "
                                  "AND ts_field = ? AND field = ?", [[e, self.siem_id, p, t, f] for p, t, f, e in failed])
@@ -320,9 +386,14 @@ class IngestDelay(_Asker):
     """How late events reach each of one SIEM's index patterns that enabled rules search by @timestamp."""
     doing = "measure how late events arrive in any index pattern"
 
+    @staticmethod
+    def asks(patterns: Iterable[str]) -> List[str]:
+        """The index patterns ``ensure`` measures for ``patterns``, in the order it asks about them."""
+        return sorted({p for p in patterns if p})
+
     def ensure(self, patterns: Iterable[str], fetch: Callable[[List[str]], List[Tuple[str, Any]]]) -> Dict[str, int]:
         """Measure each of ``patterns``, and keep the answers. A search that fails keeps the last one."""
-        items = sorted({p for p in patterns if p})
+        items = self.asks(patterns)
         if not items:
             return {"searches": 0, "checked": 0, "failed": 0}
         answered, failed = self._ask(items, fetch, (OK, NO_SAMPLE, NO_INDICES))
@@ -337,12 +408,11 @@ class IngestDelay(_Asker):
 
     def _store(self, answered, failed, now: datetime) -> None:
         with self.db.get_shared_connection() as conn:
-            if answered:
-                conn.executemany(
-                    "INSERT INTO siem_ingest_delay (siem_id, pattern, status, p95_ms, sample, checked_at, last_error) "
-                    "VALUES (?, ?, ?, ?, ?, ?, NULL) ON CONFLICT (siem_id, pattern) DO UPDATE SET status = EXCLUDED.status, "
-                    "p95_ms = EXCLUDED.p95_ms, sample = EXCLUDED.sample, checked_at = EXCLUDED.checked_at, last_error = NULL",
-                    [[self.siem_id, p, s, ms, n, now] for p, s, ms, n in answered])
+            many_rows.insert(
+                conn, "INSERT INTO siem_ingest_delay (siem_id, pattern, status, p95_ms, sample, checked_at, last_error)",
+                [[self.siem_id, p, s, ms, n, now] for p, s, ms, n in answered], group="(?, ?, ?, ?, ?, ?, NULL)",
+                tail="ON CONFLICT (siem_id, pattern) DO UPDATE SET status = EXCLUDED.status, p95_ms = EXCLUDED.p95_ms, "
+                     "sample = EXCLUDED.sample, checked_at = EXCLUDED.checked_at, last_error = NULL")
             if failed:
                 conn.executemany("UPDATE siem_ingest_delay SET last_error = ? WHERE siem_id = ? AND pattern = ?",
                                  [[why, self.siem_id, p] for p, why in failed])

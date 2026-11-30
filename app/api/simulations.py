@@ -1,8 +1,8 @@
 """Simulations (#118, app.services.sim): the Simulations page, where a Sim Admin starts a simulation on
 one of the client's SIEMs (with players, or none yet), follows it, adds players while it runs and ends
-it (page:simulations), and the Simulation page, where the
-players chosen for it answer its questions (page:simulation; each call also checks the person is one of
-its players). Reading needs read and changing needs write on each (main.py's maps).
+it (the Simulations group: Read to see them, Read & write to run them; main.py's maps), and the
+Simulation page, where the players chosen for it answer its questions (open to anyone signed in: each
+call checks the person is one of its players).
 
 A simulation runs on the SIEM of one of the client's destinations, in a space of its own that is never a
 destination (CLAUDE.md section 6): the SIEM is chosen by its id among the client's, never by a space.
@@ -14,6 +14,7 @@ import json
 import logging
 import math
 import re
+import uuid
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, HTTPException, Request
@@ -22,7 +23,7 @@ from fastapi.responses import HTMLResponse
 from app.api.deps import ActiveClient, DbDep, RequireUser
 from app.services import siem_kinds
 from app.services.ttl_cache import TTLCache
-from app.services.sim import client, game, packs, rules, simulation
+from app.services.sim import client, game, packs, replay, rules, simulation
 
 logger = logging.getLogger(__name__)
 
@@ -120,17 +121,18 @@ def _kibana_link(db, client_id: str, sim: dict) -> str:
     return f"{url}/s/{sim['space']}/app/security/alerts" if url and not deleted else ""
 
 
-def for_namespace(text: str, namespace: str) -> str:
+def for_sim(text: str, sim: dict) -> str:
     """A write-up's searches, written for the scenarios' own data streams (logs-…-botes), for a
-    simulation's (logs-…-<namespace>)."""
-    return re.sub(r"\blogs-([\w.*]+)-botes\b", lambda m: f"logs-{m.group(1)}-{namespace}", text)
+    simulation's (<its index prefix>-…-<its namespace>)."""
+    return re.sub(r"\blogs-([\w.*]+)-botes\b",
+                  lambda m: replay.stream(sim["index_prefix"], m.group(1), sim["namespace"]), text)
 
 
-def player_writeup(text: str, namespace: str) -> str:
+def player_writeup(text: str, sim: dict) -> str:
     """A write-up as a player sees it once answered: for their simulation's data, without the notes
     on TIDE's own rules (for the Sim Admin)."""
     kept = [p for p in re.split(r"\n\s*\n", text) if not p.lstrip().startswith("**With TIDE:**")]
-    return for_namespace("\n\n".join(kept), namespace)
+    return for_sim("\n\n".join(kept), sim)
 
 
 def answer_parts(writeup: str) -> Dict[str, str]:
@@ -166,9 +168,11 @@ def page_context(db, client_id: str, user, tab: str = "") -> Dict[str, Any]:
     store = _store(db, client_id)
     sims = simulation.list_all(store)
     return {"siems": siems(db), "scenarios": scenarios(), "noise_levels": packs.NOISE_LEVELS,
+            "default_prefix": replay.DEFAULT_PREFIX,
+            "new_id": uuid.uuid4().hex[:8],       # the id a simulation started from the form takes: its namespace's default
             "users": _client_users(db, client_id),
             "sims": sims, "names": _names(), "states": STATES,
-            "can_run": user is None or user.can_write("page:simulations"),
+            "can_run": user is None or user.can_write("simulations"),
             "selected": None, "tab": tab if tab in TABS else "run", "focus": _focus(sims)}
 
 
@@ -193,7 +197,7 @@ def _questions(sim: dict, shown: list) -> list:
             sc = packs.scenario(sid)
             items = []
             for q in game.questions(sc):
-                text = for_namespace(q.writeup, sim["namespace"])
+                text = for_sim(q.writeup, sim)
                 items.append((q, answer_parts(text), len(saved_searches(text))))
             out.append((sc, items))
         except packs.PackError:
@@ -289,27 +293,28 @@ def _summary(done: list) -> tuple[str, str]:
 
 def _activity(sim: dict, parts: list, reps: list, players: list, objs: list, names: dict, limit: int = 50) -> list:
     """What happened in the simulation, newest first: its start, each scenario added with its parts, each
-    replay asked for, started (when it waited) and finished, each player added, each problem met, its end."""
+    replay asked for, started (when it waited) and finished, each player added, each problem met, its end.
+    Each is who did it (``who``, '' for what TIDE did) and what they did (``text``), shown apart."""
     events: list = []
 
-    def add(at, text: str, warn: bool = False) -> None:
+    def add(at, text: str, warn: bool = False, who: str = "") -> None:
         if at:
-            events.append((at, len(events), text, warn))
+            events.append((at, len(events), who, text, warn))
 
     def name(sid: str) -> str:
         return names.get(sid, sid) if sid else "Every scenario"
 
-    add(sim["created_at"], f"{sim['created_by']} started it")
+    add(sim["created_at"], "started it", who=sim["created_by"])
     for p in parts:
         asked = [PART_NAMES[k] for k in ("rules", "tide", "questions", "logs") if p[k]]
-        add(p["added_at"], f"{p['added_by']} added {name(p['scenario'])}: {_and(asked) if asked else 'nothing yet'}")
+        add(p["added_at"], f"added {name(p['scenario'])}: {_and(asked) if asked else 'nothing yet'}", who=p["added_by"])
     for pl in players:
-        add(pl.get("added_at"), f"{pl.get('added_by') or 'Someone'} added {pl['name']} as a player")
+        add(pl.get("added_at"), f"added {pl['name']} as a player", who=pl.get("added_by") or "Someone")
     for r in reps:
         waited = r["started_at"] is None or (r["requested_at"] and (r["started_at"] - r["requested_at"]).total_seconds() > 2)
         again = f", for the {_nth(r['pass'])} time" if (r["pass"] or 1) > 1 else ""
-        add(r["requested_at"], f"{r['requested_by']} asked to replay {name(r['scenario'])}'s logs"
-                               f"{', after the replays before them' if r['after'] and waited else ''}")
+        add(r["requested_at"], f"asked to replay {name(r['scenario'])}'s logs"
+                               f"{', after the replays before them' if r['after'] and waited else ''}", who=r["requested_by"])
         if r["started_at"] and waited:
             add(r["started_at"], f"{name(r['scenario'])}'s logs replaying{again}")
         sent = int((r["progress"] or {}).get("sent") or 0)
@@ -322,9 +327,9 @@ def _activity(sim: dict, parts: list, reps: list, players: list, objs: list, nam
     for o in objs:
         if o["kind"] == client.PROBLEM:
             add(o.get("made_at"), f"{o['name']}: {o['note']}", warn=True)
-    add(sim["ended_at"], f"{sim['ended_by'] or 'Someone'} ended it")
+    add(sim["ended_at"], "ended it", who=sim["ended_by"] or "Someone")
     events.sort(key=lambda e: (e[0], e[1]), reverse=True)
-    return [{"at": at, "text": text, "warn": warn} for at, _, text, warn in events[:limit]]
+    return [{"at": at, "who": who, "text": text, "warn": warn} for at, _, who, text, warn in events[:limit]]
 
 
 def _cleanup_lines(sim: dict, status: dict) -> list:
@@ -352,7 +357,7 @@ def _panel(db, client_id: str, sim: dict, user) -> Dict[str, Any]:
     store, sim_id, names = _store(db, client_id), sim["id"], _names()
     parts, reps = simulation.scenario_parts(store, sim_id), simulation.replays(store, sim_id)
     objs, rule_rows, players = client.objects(store, sim_id), simulation.rule_results(store, sim_id), simulation.players(store, sim_id)
-    can_run, kibana = user is None or user.can_write("page:simulations"), _kibana_link(db, client_id, sim)
+    can_run, kibana = user is None or user.can_write("simulations"), _kibana_link(db, client_id, sim)
     busy = not sim["interrupted"] and (sim["state"] in simulation.ACTIVE
                                         or any(p["state"] == "setting_up" for p in parts)
                                         or any(r["state"] in simulation.WAITING for r in reps))
@@ -484,16 +489,19 @@ def _dashboard(request: Request, store, sim: dict, me: Optional[str], poll_url: 
 
 @router.get("/api/simulations/{sim_id}/answers", response_class=HTMLResponse)
 def simulation_answers(sim_id: str, request: Request, db: DbDep, client_id: ActiveClient, user: RequireUser):
-    """The Answers tab for one simulation: its questions, each with its answer and how to find it in its
-    own data, and the notes on its rules (for the Sim Admin)."""
+    """The Answers tab for one simulation: each scenario's story, as its players read it, then its
+    questions, each with its answer and how to find it in its own data, and the notes on its rules (for
+    the Sim Admin)."""
     sim = _sim_or_404(db, client_id, sim_id)
+    questions = _questions(sim, simulation.question_scenarios(_store(db, client_id), sim))
     return request.app.state.templates.TemplateResponse(request, ANSWERS_TAB, {
-        "sim": sim, "questions": _questions(sim, simulation.question_scenarios(_store(db, client_id), sim)), "can_save": _can_save(sim, user)})
+        "sim": sim, "questions": questions, "can_save": _can_save(sim, user),
+        "stories": {sc.id: for_sim(_story(sc), sim) for sc, _items in questions}})
 
 
 def _can_save(sim: dict, user) -> bool:
     """Save in Kibana (#126): who can run simulations, while the simulation's space is there."""
-    return ((user is None or user.can_write("page:simulations")) and not sim["cleaned"]
+    return ((user is None or user.can_write("simulations")) and not sim["cleaned"]
             and sim["state"] not in ("setting_up", "cleaning_up", "failed"))
 
 
@@ -506,8 +514,8 @@ async def save_question_searches(sim_id: str, request: Request, db: DbDep, clien
     from starlette.concurrency import run_in_threadpool
     from app.services.sim.replay import ElasticError
     sim = _sim_or_404(db, client_id, sim_id)
-    if not _can_save(sim, None) or (user is not None and not user.can_write("page:simulations")):
-        why = ("it needs the right to run simulations" if user is not None and not user.can_write("page:simulations")
+    if not _can_save(sim, None) or (user is not None and not user.can_write("simulations")):
+        why = ("it needs the right to run simulations" if user is not None and not user.can_write("simulations")
                else "the simulation has no space in Kibana now")
         return HTMLResponse(f'<div class="alert alert-danger">Could not save them: {why}.</div>')
     form = await request.form()
@@ -520,7 +528,7 @@ async def save_question_searches(sim_id: str, request: Request, db: DbDep, clien
             question = None
     if question is None:
         return HTMLResponse('<div class="alert alert-danger">Could not save them: there is no such question.</div>')
-    text = for_namespace(question.writeup, sim["namespace"])
+    text = for_sim(question.writeup, sim)
     searches = saved_searches(text)
     if not searches:
         return HTMLResponse('<div class="alert alert-danger">Could not save them: this question has no KQL or ES|QL search.</div>')
@@ -551,16 +559,21 @@ def simulations_list(request: Request, db: DbDep, client_id: ActiveClient, user:
 @router.post("/api/simulations/start", response_class=HTMLResponse)
 async def start_simulation(request: Request, db: DbDep, client_id: ActiveClient, user: RequireUser):
     """Start a simulation with one scenario (``scenario``; a script may send several as ``scenarios``) and
-    the parts ticked for it."""
+    the parts ticked for it, its data streams under ``index_prefix`` (replay.DEFAULT_PREFIX when not given)
+    and ``namespace``, its space named ``space_name`` (each as simulation.start takes them, its defaults
+    when blank), under the id the form offered (``sim_id``)."""
     form = await request.form()
     parts = _parts(form)
     try:
         siem = simulation.siem_for(db, str(form.get("siem_id") or ""))
         chosen = form.getlist("scenario") or form.getlist("scenarios")
+        prefix = str(form.get("index_prefix") or "").strip().lower() or replay.DEFAULT_PREFIX
         sim_id = simulation.start(_store(db, client_id), siem, [str(s) for s in chosen],
                                   str(form.get("noise") or "quiet"), float(form.get("speed") or 10),
                                   _people(db, client_id, form.getlist("players")), _who(user)[1], actor=_actor(user),
-                                  parts=parts)
+                                  parts=parts, prefix=prefix, space_name=str(form.get("space_name") or ""),
+                                  namespace=str(form.get("namespace") or "").strip().lower(),
+                                  sim_id=str(form.get("sim_id") or ""))
     except (simulation.SimError, ValueError) as exc:
         # A refusal is shown where the simulation would have opened: htmx swaps only a 2xx, and a 4xx
         # would leave just app.js's "Could not complete that" toast, without the reason.
@@ -652,7 +665,7 @@ def _scenario_dialog(request: Request, db, client_id: str, sim: dict, user, scen
         "noise_levels": packs.NOISE_LEVELS, "form": {**defaults, **(form or {})}, "error": error,
         "when": any(r["state"] in simulation.WAITING for r in reps),
         "opened": sim["state"] in simulation.OPEN and not sim["interrupted"],
-        "can_run": user is None or user.can_write("page:simulations")})
+        "can_run": user is None or user.can_write("simulations")})
 
 
 def _refused(response: HTMLResponse) -> HTMLResponse:
@@ -759,7 +772,7 @@ def _players_dialog(request: Request, db, client_id: str, sim: dict, user, error
     playing = {p["user_id"] for p in simulation.players(_store(db, client_id), sim["id"])}
     return request.app.state.templates.TemplateResponse(request, PLAYERS, {
         "sim": sim, "users": [u for u in _client_users(db, client_id) if u["id"] not in playing],
-        "running": simulation.running(sim), "can_run": user is None or user.can_write("page:simulations"), "error": error})
+        "running": simulation.running(sim), "can_run": user is None or user.can_write("simulations"), "error": error})
 
 
 @router.get("/api/simulations/{sim_id}/players", response_class=HTMLResponse)
@@ -805,7 +818,7 @@ def _cleanup_dialog(request: Request, db, client_id: str, sim: dict, user, error
     return request.app.state.templates.TemplateResponse(request, CLEAN_UP_DIALOG, {
         "sim": sim, "status": simulation.cleanup_status(sim, client.objects(store, sim["id"])), "error": error,
         "ended": sim["state"] == "ended" or (sim["state"] == "cleaning_up" and sim["interrupted"]),
-        "can_run": user is None or user.can_write("page:simulations")})
+        "can_run": user is None or user.can_write("simulations")})
 
 
 @router.get("/api/simulations/{sim_id}/clean-up", response_class=HTMLResponse)
@@ -860,9 +873,9 @@ def _play(db, client_id: str, sim: dict, user_id: str) -> Dict[str, Any]:
             sc = packs.scenario(sid)
         except packs.PackError:
             continue
-        parts.append({"scenario": sc, "story": for_namespace(_story(sc), sim["namespace"]),
+        parts.append({"scenario": sc, "story": for_sim(_story(sc), sim),
                       "questions": [{"q": q, "mine": mine.get(q.key, {}),
-                                     "parts": answer_parts(player_writeup(q.writeup, sim["namespace"]))}
+                                     "parts": answer_parts(player_writeup(q.writeup, sim))}
                                     for q in game.questions(sc)]})
     return {"sim": sim, "parts": parts, "board": simulation.board(store, sim["id"]), "me": user_id,
             "kibana": _kibana_link(db, client_id, sim), "states": STATES}

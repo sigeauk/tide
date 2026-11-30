@@ -1,0 +1,23 @@
+{#
+  A client's Role Templates › ⋮ › Reset to defaults (api.management.reset_client_permissions_dialog):
+  every role's access on the client back to the install-wide defaults (Settings → Management → Role
+  defaults). Resetting closes the dialog and redraws the grid. Context: client.
+#}
+{% from "macros/modal.html" import close_button %}
+<div class="modal-overlay" data-click="backdrop.remove">
+    <div class="modal-content modal-sm" data-stop-click role="dialog" aria-modal="true" aria-labelledby="role-reset-title">
+        <div class="modal-header">
+            <h3 class="modal-title" id="role-reset-title">Reset to defaults</h3>
+            {{ close_button('data-click="modal.remove"', 'Cancel') }}
+        </div>
+        <form name="Reset Role Templates" hx-post="/api/management/clients/{{ client.id }}/permissions/reset" hx-swap="none"
+              class="stack gap-ms">
+            <p class="text-secondary m-0">Give every role on <strong>{{ client.name }}</strong> the access new clients
+                start with. What was chosen here for ENGINEER, ANALYST and SIM ADMIN is replaced.</p>
+            <div class="modal-actions">
+                <button name="Cancel" type="button" class="btn btn-secondary" data-click="modal.remove">Cancel</button>
+                <button name="Reset" type="submit" class="btn btn-primary">Reset</button>
+            </div>
+        </form>
+    </div>
+</div>

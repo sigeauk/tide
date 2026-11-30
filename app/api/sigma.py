@@ -18,6 +18,8 @@ from app import sigma_helper as sigma
 
 import logging
 
+from app.log import rule_label
+
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/sigma", tags=["sigma"])
@@ -446,14 +448,16 @@ def deploy_to_siem(
         # nothing else in the space changed. See sync_single_rule / CHANGELOG 5.1.2.
         if new_rule_id:
             try:
+                sigma_rule = yaml.safe_load(yaml_content) or {}
+            except yaml.YAMLError:
+                sigma_rule = {}
+            try:
                 from app.api.rules import sync_single_rule
                 sync_single_rule(db, client_id, new_rule_id, siem_id, target_space, user.id, user.username)
             except Exception:
-                logger.exception("Post-deploy targeted sync failed for %s", new_rule_id)
-            try:
-                sigma_id = str((yaml.safe_load(yaml_content) or {}).get("id") or "")
-            except yaml.YAMLError:
-                sigma_id = ""
+                logger.exception("Post-deploy targeted sync failed for rule %s",
+                                 rule_label(sigma_rule.get("title"), new_rule_id))
+            sigma_id = str(sigma_rule.get("id") or "")
             from app.services import rule_origins
             rule_origins.record_for_client(
                 db, client_id, (new_rule_id, siem_id, target_space), "sigma", sigma_id, "deployed", user.username,

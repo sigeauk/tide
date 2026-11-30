@@ -45,38 +45,42 @@
 {% for g in games %}
 {% set s, sim = g.sim, g.sim %}
 <section class="card card-padded card-mb sys-section" data-fold="play-{{ s.id }}" aria-label="Simulation">
-    {# Folds as every page section does (window_ui.section_title), its state beside the title. #}
+    {# Folds as every page section does (window_ui.section_title), its state beside the title and its
+       space in Kibana at the end of the row, as a system's sections have their actions. #}
     {% set title %}{% for part in g.parts %}{{ part.scenario.label }}{% if not loop.last %}, {% endif %}{% endfor %}{% endset %}
     <div class="sys-section__head">
         <h2 class="section-title sys-section__title">
             <button type="button" class="sys-section__toggle" data-rm-collapse aria-expanded="true" title="Collapse or expand {{ title }}">
                 <span class="sys-section__chev" aria-hidden="true">{{ icon('chevron-down', '16') }}</span>{{ icon('binoculars', '18') }} <span id="sim-title-{{ s.id }}">{{ title }}</span>
+                {% include "partials/simulation_state.html" %}
             </button>
-            {% include "partials/simulation_state.html" %}
         </h2>
-    </div>
-    <div class="sys-section__body">
         {% if g.kibana %}
-        <div class="modal-actions">
-            <a name="Open in Kibana" class="btn btn-primary" href="{{ g.kibana }}" target="_blank" rel="noopener">{{ icon('external-link', '15') }} Open the space in Kibana</a>
+        <div class="sys-section__tools">
+            <a name="Open in Kibana" class="btn btn-primary btn-sm" href="{{ g.kibana }}" target="_blank" rel="noopener">{{ icon('external-link', '14') }} Open the space in Kibana</a>
         </div>
         {% endif %}
+    </div>
+    {# Its parts one under another, the same space between each (.sim-play): setting up, the scenarios,
+       the board. #}
+    <div class="sys-section__body sim-play">
         {% if s.state == 'setting_up' %}
         <p class="rm-note">{{ icon('loader', '13', 'spin') }} Setting up: its space, rules and logs are on their way. Read the questions now; answers open when the replay starts, and this page shows it.</p>
         {% endif %}
-        {# Each scenario's story and questions; one whose questions are shown later is appended here
-           (simulation_watch, below), with the board if there was none. #}
+        {# Each scenario's story and questions, each folding by its title when there are several (its
+           fold kept in this store, which it sits straight under); one whose questions are shown later is
+           appended here (simulation_watch, below), with the board if there was none. #}
         {% set asked = g.parts | selectattr('questions') | list %}
-        <div id="sim-parts-{{ s.id }}">
+        {% set foldable = g.parts | length > 1 %}
+        <div id="sim-parts-{{ s.id }}" class="sim-parts" data-fold-store="tide.simulationFolds">
             {% for part in g.parts %}{% include "partials/simulation_part.html" %}{% endfor %}
             {% if not asked %}
             {# A scenario with none, such as the demo (#127): nothing to answer, so no board either. #}
             <p class="rm-empty" id="sim-noq-{{ s.id }}">Its scenarios have no questions.</p>
             {% endif %}
         </div>
-        <div id="sim-board-wrap-{{ s.id }}">
-            {% if asked %}{% set board, me = g.board, g.me %}{% include "partials/simulation_player_board.html" %}{% endif %}
-        </div>
+        {# Empty (and so no gap) until there is a board. #}
+        <div id="sim-board-wrap-{{ s.id }}">{%- if asked %}{% set board, me = g.board, g.me %}{% include "partials/simulation_player_board.html" %}{% endif -%}</div>
         {% set parts = g.parts %}
         {% include "partials/simulation_watch.html" %}
     </div>

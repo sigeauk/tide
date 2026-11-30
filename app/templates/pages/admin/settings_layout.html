@@ -12,8 +12,8 @@
 {% block content %}
 {% set tabs = [('management', '/settings/management', 'users', 'Management', user and user.is_admin()),
                ('diagnostics', '/settings/diagnostics', 'activity', 'Diagnostics', user and (user.is_superadmin or user.is_support())),
-               ('docs', '/settings/docs', 'book-open', 'Documentation', not user or user.can_read('page:documentation')),
-               ('changelog', '/settings/changelog', 'file-text', 'Changelog', not user or user.can_read('page:documentation')),
+               ('docs', '/settings/docs', 'book-open', 'Documentation', not user or user.can_read('docs')),
+               ('changelog', '/settings/changelog', 'file-text', 'Changelog', not user or user.can_read('docs')),
                ('settings', '/settings/profile', 'user', 'Profile & Preferences', true)] %}
 {# The page is named after its tab, as the breadcrumb and the browser tab name it (Settings is the group). #}
 {% set ns = namespace(title='Settings') %}

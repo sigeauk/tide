@@ -18,6 +18,8 @@ import glob
 from datetime import datetime, timedelta
 from typing import Optional, List, Dict
 
+from app.log import siem_label
+
 logger = logging.getLogger(__name__)
 
 # Canonical paths inside the container
@@ -136,7 +138,7 @@ def export_rule_logs(
 
         if not rules:
             logger.warning(
-                f"No detection rules to export (siem_id={siem_id or '<any>'}, "
+                f"No detection rules to export (SIEM {siem_label(siem_id) if siem_id else '<any>'}, "
                 f"space={space or '<any>'})"
             )
             return 0
@@ -257,7 +259,7 @@ def run_rule_log_export(db, siem_id: Optional[str] = None) -> int:
             per_siem = [s for s in per_siem if str(s.get("id")) == str(siem_id)]
             if not per_siem:
                 logger.debug(
-                    f"run_rule_log_export: siem_id={siem_id} not in logging-enabled set, skipping"
+                    f"run_rule_log_export: SIEM {siem_label(siem_id)} not in logging-enabled set, skipping"
                 )
                 return 0
 
@@ -285,7 +287,7 @@ def run_rule_log_export(db, siem_id: Optional[str] = None) -> int:
                         target_spaces = sorted(set(db.get_siem_spaces(sid) or [])
                                                | set(db.get_siem_spaces_cached(sid) or []))
                     except Exception as exc:
-                        logger.warning(f"Could not read the spaces of SIEM {sid}: {exc}")
+                        logger.warning(f"Could not read the spaces of SIEM {siem_label(siem)}: {exc}")
                         target_spaces = []
                 # Belt-and-braces: if we still have nothing, drop a single
                 # "_all" file holding every rule for the SIEM so the operator

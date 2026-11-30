@@ -1,0 +1,19 @@
+{#
+  Settings → Management → Integrations → the Keycloak card's ⋮ → Role mapping (api.management.keycloak_role_mapping,
+  super admins): which Keycloak groups or realm roles give which role on which clients (#133,
+  app.services.keycloak_roles). Its body (partials/keycloak_role_mapping.html) is drawn again by each
+  add and delete. Context: body.
+#}
+{% from "macros/modal.html" import close_button %}
+<div class="modal-overlay" data-click="backdrop.remove">
+    <div class="modal-content modal-lg" data-stop-click role="dialog" aria-modal="true" aria-labelledby="kc-mapping-title">
+        <div class="modal-header">
+            <h3 class="modal-title" id="kc-mapping-title">Role mapping</h3>
+            {{ close_button('data-click="modal.remove"', 'Close') }}
+        </div>
+        <div id="kc-mapping-body" class="stack gap-md">{{ body | safe }}</div>
+        <div class="modal-actions">
+            <button name="Close" type="button" class="btn btn-secondary" data-click="modal.remove">Close</button>
+        </div>
+    </div>
+</div>

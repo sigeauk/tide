@@ -51,6 +51,9 @@ Only needed if you use Keycloak. See [Single sign-on with Keycloak](#single-sign
 | `RULE_LOG_PATH` | A host folder that receives a copy of each daily rule-log export. They are always written to `data/log/rules/` as well. See [Rule-log export](OPERATIONS.md#rule-log-export). |
 | `ELASTIC_APM_ENABLED` and the other `ELASTIC_APM_*` settings | Send TIDE's own performance traces to an Elastic APM server. `.env.example` turns this on; set `ELASTIC_APM_ENABLED=false` if you have no APM server. |
 | `CSP_MODE` | `report-only` makes browsers only report what TIDE's Content-Security-Policy refuses, in **Settings → Diagnostics**, instead of blocking it. Use it only while something the policy blocks stops TIDE working, until a release fixes it. Default `enforce`. |
+| `ELASTIC_VALIDATOR_KEEP` | `false` starts Elastic's validator afresh for every rule it checks, instead of keeping it running while TIDE is in use (it stops by itself after 15 minutes with nothing to check). Only if the kept validator misbehaves, until a release fixes it: each check then takes a few seconds longer. Default `true`. |
+| `TIDE_SYNC_PARALLEL` | How many things a rule sync asks Kibana and Elasticsearch at once, from `1` to `16`. Default `4`. `1` asks one thing after another, as earlier releases did: use it if your Kibana struggles while a sync runs, or sits behind a proxy that limits how many requests it takes at once. A higher number only helps where Kibana answers slowly and has room to answer more at a time. |
+| `TIDE_DUCKDB_MEMORY_LIMIT` | How much memory each of TIDE's open databases may hold, such as `1GB`. Default `512MB`. A database that needs more stops the request with an out-of-memory error ([D566](ERRORS.md#d566)). Each open database (TIDE's own and each client's) has this much, so leave the host room for all of them: **Settings → Diagnostics → Memory** shows the host's memory, what TIDE uses and each open database against its limit. |
 | `AUTH_DISABLED` | `true` turns sign-in off entirely. Only for isolated testing; never on a live install. |
 
 Your SIEMs, OpenCTI, GitLab and Keycloak instances are not set in `.env`. They are added in TIDE itself: see [Integrations](#integrations).
@@ -112,7 +115,14 @@ In your realm, create an **OpenID Connect** client for TIDE:
 
 ### 2. Send group membership in the token
 
-Add a **Group Membership** mapper to the client (token claim name `groups`), so TIDE can see each person's groups.
+TIDE gives people their roles from their Keycloak groups (see [Give roles from Keycloak groups](#give-roles-from-keycloak-groups)), so Keycloak has to send the groups, from every client TIDE signs people in through:
+
+1. In Keycloak, open **Client scopes** and **Create client scope**: name it `groups`, type **Default**, protocol **OpenID Connect**, and save.
+2. On its **Mappers** tab, click **Configure a new mapper** and choose **Group Membership**. Name it `groups`, set **Token Claim Name** to `groups`, and turn on **Add to ID token** and **Add to access token**. **Full group path** can be on or off: TIDE matches a group by its own name and by its path. Save.
+3. Open **Clients**, then TIDE's client (`tide-app`), its **Client scopes** tab, and **Add client scope**: choose `groups` and add it as **Default**.
+4. If people type their Keycloak password into TIDE's own form through a separate password-grant client (`KEYCLOAK_PASSWORD_GRANT_CLIENT_ID`, for example `admin-cli`), add `groups` to that client the same way. Without it, a first sign-in through the form carries no groups, so the new account gets no start.
+
+Keycloak sends no `groups` at all for someone in no group, which TIDE reads as no groups. Realm roles are sent without a mapper, but only from a client with **Full scope allowed** on (Keycloak's own `admin-cli` has it off), so map groups rather than realm roles when people use TIDE's form.
 
 ### 3. Tell TIDE about Keycloak
 
@@ -124,9 +134,25 @@ There is one Keycloak integration, the one TIDE signs people in with. If you del
 
 ### How TIDE treats single sign-on users
 
-- **First sign-in creates the account.** TIDE gives the person a role on the Primary Client from their Keycloak groups or realm roles: a group or role named `admin`, `engineer` or `analyst` (or the plural) gives that role; otherwise they become an Analyst.
-- **Platform Admin.** Membership of a Keycloak group named `superadmin` makes someone a TIDE super admin, but only when their account is first created. After that, roles and Platform Admin are managed in TIDE (Management → Users), and Keycloak changes don't alter them.
+- **First sign-in creates the account.** Keycloak's **Role mapping** (below) gives it its start: a starting role, and the clients a mapping names. With no client named, the person is on no client yet: Home tells them so, and an admin adds them to one.
+- **After that, TIDE decides.** An admin adds people to clients and sets their roles in TIDE (a client's **Assigned users**, or Management → Users), and later sign-ins don't change them.
+- **Platform Admin** is only ever granted in TIDE (Management → Users), never from Keycloak.
 - **Matching existing accounts.** A person is matched to an existing TIDE account by their Keycloak ID, then username, then email. Accounts that are only TIDE accounts are never linked to single sign-on automatically.
+
+### Give roles from Keycloak groups
+
+In **Settings → Management → Integrations**, open the **⋮** on the Keycloak card and choose **Role mapping**. Each mapping gives everyone in a Keycloak group or realm role a starting role (Admin, Engineer or Analyst): for example `analyst-l1`, `analyst-l2` and `analyst-l3` each to Analyst, `engineer` to Engineer and `admin` to Admin.
+
+1. Type the **Keycloak group**: its name (`analyst-l1`), its path (`team/analyst-l1`), or a realm role. The groups and roles recent sign-ins carried are offered as you type.
+2. Choose the **Starting role**.
+3. Choose **Clients** to put people on them with that role when their account is made, or none for a starting role only. The same group and role again adds its clients to the mapping.
+4. Click **Add mapping**.
+
+A mapping is used when someone's account is made, at their first sign-in through Keycloak; nothing changes for people who already have one. For example, someone in `analyst-l1`, mapped with no clients, signs in as an Analyst on no client; an admin can then add them to a client as an Engineer. Each sign-in also notes the starting role their groups give, which is ticked when an admin picks them in **Manage users**, and shown on their **SSO** badge. Deleting a mapping changes nobody's clients or roles.
+
+### Signing in through TIDE's own form
+
+Someone with a single sign-on account can also type their Keycloak password into TIDE's sign-in form (with a password-grant client, or **Direct access grants** on TIDE's client). TIDE asks Keycloak every time, so a password changed in Keycloak and an account disabled there count, and keeps the password's hash. Only when Keycloak can't be asked (it doesn't answer, or TIDE has no client allowed to check passwords) does that kept password sign them in. When Keycloak refuses a password TIDE kept, TIDE forgets it.
 
 ---
 
@@ -138,12 +164,13 @@ Each person can hold one or more roles on each client, and different roles on di
 
 | Role | Typically |
 |------|-----------|
-| **Admin** | Manages the client: its users, roles, destinations and settings. |
-| **Analyst** | Works with rules, baselines, systems and threats. |
-| **Engineer** | Reads dashboards, coverage and reports. |
+| **Admin** | Manages the client: its users, roles, destinations and settings, with full access to every page. |
+| **Engineer** | Builds detection: changes rules, libraries, baselines and threats, and moves rules. |
+| **Analyst** | Reads everything and tunes rules: records outcomes, raises GitLab issues and mutes findings. |
+| **Sim Admin** | Runs the client's simulations. Granted and removed by super admins only. |
 | **Support** | Opens **Diagnostics** for that client only. Granted and removed by super admins only. |
 
-What each role may read and change is set per client in its **Role Templates**, on the **Users** tab of the client's page in Management.
+Engineer, Analyst and Sim Admin are described as a new client has them. What each can open and change is set per client in its **Role Templates**, on the **Users** tab of the client's page in Management (see [Choose what each role can do](CLIENTS.md#choose-what-each-role-can-do)). A client made before TIDE 7.1.5 keeps the access its roles had then.
 
 ### Platform Admin (super admin)
 

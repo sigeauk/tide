@@ -26,6 +26,8 @@ import requests
 
 from app.services import credentials, errors, tls
 
+from app.log import siem_label
+
 logger = logging.getLogger(__name__)
 
 ALL_AGENTS = "*"
@@ -448,5 +450,5 @@ def agent_groups(siem: dict) -> Optional[list]:
     try:
         return [ALL_AGENTS] + Manager.from_settings(s).groups()
     except WazuhError as exc:
-        logger.info("Could not list the agent groups of Wazuh SIEM %s: %s", siem.get("id"), exc)
+        logger.info("Could not list the agent groups of Wazuh SIEM %s: %s", siem_label(siem), exc)
         return None

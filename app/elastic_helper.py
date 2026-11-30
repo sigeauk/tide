@@ -10,19 +10,19 @@ import uuid
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
-from typing import Tuple, Optional, Dict, Any
+from typing import Tuple, Optional, Dict, Any, List
 from dotenv import load_dotenv
 try:
     # Works when caller put /app/app on sys.path (legacy sync entrypoint
     # in app/services/sync.py does this before `import elastic_helper`).
-    from log import log_debug, log_error, log_info
+    from log import log_debug, log_error, log_info, rule_label
 except ModuleNotFoundError:
     # Works when caller imported via the package path
     # (`from app.elastic_helper import ...`) — e.g. test_rule, promotion,
     # management. Without this fallback, a uvicorn hot-reload that
     # re-executes this module before sync.py has run leaves test_rule
     # raising `ModuleNotFoundError: No module named 'log'` → HTTP 500.
-    from app.log import log_debug, log_error, log_info
+    from app.log import log_debug, log_error, log_info, rule_label
 
 from app.services import errors
 from app.services.tls import Session as TlsSession, describe_error as describe_tls_error, siem_verify
@@ -1466,6 +1466,22 @@ def _answered(answer) -> Optional[tuple]:
     return None
 
 
+def fetch_index_exists(session, base_url, patterns, es_direct_url=None):
+    """Whether each of ``patterns`` matches an index now, in order: True, False, or None when the SIEM
+    couldn't say (an error for that pattern, or for the whole request). One ``_msearch`` of searches that
+    read nothing, so a sync asks once about all the patterns it knows to match no index, not for each
+    one's field caps. Used by the field catalogue (``MappingCatalogue.ensure``'s ``exists``)."""
+    found = _msearch(session, base_url, es_direct_url,
+                     [(pattern, {"size": 0, "track_total_hits": False, "terminate_after": 1}) for pattern in patterns],
+                     lambda _answer: ("ok", None))
+    return [None if status == "error" else status != "no_indices" for status, _value in found]
+
+
+def make_index_exists_fetcher(session, base_url, es_direct_url=None):
+    """A ``patterns -> [True | False | None]`` callable for ``MappingCatalogue.ensure``."""
+    return lambda patterns: fetch_index_exists(session, base_url, patterns, es_direct_url)
+
+
 def _newest_answer(answer: dict):
     """One _msearch answer (``fetch_newest_events``) with results, as (status, value)."""
     hits = (answer.get("hits") or {}).get("hits") or []
@@ -1478,19 +1494,83 @@ def _newest_answer(answer: dict):
         return "error", f"not a date: {str(value)[:40]}"
 
 
+RESOLVE_WORKERS = 10     # index patterns resolved at once (_resolve/index reads the cluster's list: cheap)
+
+
+def _resolve_targets(session, base_url, es_direct_url, patterns) -> Dict[str, Optional[List[str]]]:
+    """What a search on each index pattern searches, as Elasticsearch expands it for a search
+    (``_resolve/index``): ``{pattern: [data stream, alias or index]}``, a data stream or alias in place
+    of its own indexes, [] when it matches nothing. None for a pattern it can't say (a remote cluster's,
+    date math, or a request that failed): that one is searched itself, as before."""
+    from urllib.parse import quote
+
+    def one(pattern):
+        if any(c in pattern for c in ":<,"):
+            return pattern, None
+        try:
+            res = _es_get(session, base_url, es_direct_url,
+                          f"/_resolve/index/{quote(pattern, safe='*-.')}?ignore_unavailable=true&allow_no_indices=true")
+            if res.status_code == 404:
+                return pattern, []
+            if res.status_code != 200:
+                return pattern, None
+            data = res.json() or {}
+        except Exception:   # noqa: BLE001 - the pattern is searched itself
+            return pattern, None
+        streams, aliases = data.get("data_streams") or [], data.get("aliases") or []
+        covered = {i for d in streams for i in d.get("backing_indices") or []} | {i for a in aliases for i in a.get("indices") or []}
+        indices = [i["name"] for i in data.get("indices") or []
+                   if i.get("name") not in covered and "closed" not in (i.get("attributes") or [])]
+        return pattern, sorted({*(d["name"] for d in streams), *(a["name"] for a in aliases), *indices})
+
+    patterns = list(dict.fromkeys(patterns))
+    if not patterns:
+        return {}
+    with ThreadPoolExecutor(max_workers=min(RESOLVE_WORKERS, len(patterns))) as pool:
+        return dict(pool.map(one, patterns))
+
+
+def _newest_search(field: str) -> dict:
+    return {"size": 1, "_source": False, "track_total_hits": False, "query": {"range": {field: {"lte": "now+5m"}}},
+            "sort": [{field: {"order": "desc", "unmapped_type": "date", "numeric_type": "date"}}]}
+
+
+def _newest_of(answers: list) -> tuple:
+    """A pattern's newest event from those of what it covers, as a search on the pattern finds it: the
+    newest of them; else an error, if one failed; else no events, where it has indexes; else no index."""
+    found = [value for status, value in answers if status == "ok"]
+    if found:
+        return "ok", max(found)
+    failed = next((a for a in answers if a[0] == "error"), None)
+    if failed:
+        return failed
+    return ("no_events", None) if any(status == "no_events" for status, _v in answers) else ("no_indices", None)
+
+
 def fetch_newest_events(session, base_url, items, es_direct_url=None):
-    """The newest event of each ``(index pattern, timestamp field)`` in ``items``, in order, with one
-    ``_msearch`` per ``NEWEST_BATCH``: ``("ok", naive UTC datetime)``, ``("no_events", None)`` when the
-    pattern's indexes hold no event with that field, ``("no_indices", None)`` when it matches no index,
-    or ``("error", message)``. Each search sorts by the field and returns one hit, which Elasticsearch
-    answers from the field's index without reading the events. An event dated more than five minutes
-    ahead is left out, so one from a device with a wrong clock doesn't hide a source that has stopped.
-    Used by Rule Monitoring's newest-event check (``app.services.data_freshness``)."""
-    return _msearch(session, base_url, es_direct_url, [(pattern, {
-        "size": 1, "_source": False, "track_total_hits": False,
-        "query": {"range": {field: {"lte": "now+5m"}}},
-        "sort": [{field: {"order": "desc", "unmapped_type": "date", "numeric_type": "date"}}]}) for pattern, field in items],
-        _newest_answer)
+    """The newest event of each ``(index pattern, timestamp field)`` in ``items``, in order:
+    ``("ok", naive UTC datetime)``, ``("no_events", None)`` when the pattern's indexes hold no event with
+    that field, ``("no_indices", None)`` when it matches no index, or ``("error", message)``. Each
+    search sorts by the field and returns one hit, which Elasticsearch answers from the field's index
+    without reading the events. An event dated more than five minutes ahead is left out, so one from a
+    device with a wrong clock doesn't hide a source that has stopped. Used by Rule Monitoring's
+    newest-event check (``app.services.data_freshness``).
+
+    Asked once for each data stream, alias or index the patterns cover (``_resolve_targets``), not once
+    per pattern: patterns that overlap (logs-*, logs-endpoint.*, logs-windows.*) made Elasticsearch search
+    the same shards again for each, and on a busy cluster every shard asked costs. A pattern's answer is
+    the newest of what it covers (``_newest_of``), as a search on it would find. ``_msearch``, one per
+    ``NEWEST_BATCH`` searches."""
+    items = list(items)
+    if not items:
+        return []
+    covers = _resolve_targets(session, base_url, es_direct_url, [p for p, _f in items])
+    asked = list(dict.fromkeys(  # in the patterns' order, so one searched itself is asked as it always was
+        target for p, f in items for target in ([(p, f)] if covers.get(p) is None else [(t, f) for t in covers[p]])))
+    answers = dict(zip(asked, _msearch(session, base_url, es_direct_url, [(t, _newest_search(f)) for t, f in asked],
+                                       _newest_answer)))
+    return [answers[(p, f)] if covers.get(p) is None else _newest_of([answers[(t, f)] for t in covers[p]])
+            for p, f in items]
 
 
 def make_newest_events_fetcher(session, base_url, es_direct_url=None):
@@ -1804,9 +1884,35 @@ def _new_session(api_key, url):
     return session
 
 
+class _Ahead:
+    """A check's fetcher whose question is asked ahead: ``reads`` starts ``fetch`` on what ``check.ensure``
+    will ask for ``wanted`` (``check.asks``), and when ``ensure`` asks exactly that, it gets that answer.
+    Anything else it asks is fetched then, as is everything when the check can't say what it will ask.
+    ``ms``: how long the read asked ahead took."""
+
+    def __init__(self, reads, fetch, check, wanted):
+        self._fetch = fetch
+        asks = getattr(check, "asks", None)
+        self._items = list(asks(wanted)) if callable(asks) else None
+        self._read = reads.submit(fetch, self._items) if self._items else None
+
+    def __call__(self, asked):
+        if self._read is not None and list(asked) == self._items:
+            return self._read.result()
+        return self._fetch(asked)
+
+    @property
+    def ms(self) -> float:
+        return self._read.ms if self._read is not None else 0.0
+
+
+def _ahead(reads, fetch, check, wanted) -> _Ahead:
+    return _Ahead(reads, fetch, check, wanted)
+
+
 def _process_rules(session, base_url, all_rules, check_mappings=True, catalogue=None,
                    elasticsearch_url=None, force_catalogue=False, search_time_history=None, weights=None,
-                   freshness=None, field_data=None, ingest_delay=None):
+                   freshness=None, field_data=None, ingest_delay=None, reads=None, later=None):
     """Turn raw Kibana rule payloads into scored rows.
 
     Field checks read the SIEM's field catalogue; the SIEM is only asked about index
@@ -1818,7 +1924,11 @@ def _process_rules(session, base_url, all_rules, check_mappings=True, catalogue=
     ``field_data`` (``FieldData``) whether recent events have a value in each field enabled rules
     match on that their index patterns map (refreshed as ``force_catalogue`` says, else daily);
     ``ingest_delay`` (``IngestDelay``) how late events reach each pattern enabled rules search by @timestamp.
+    None of the three changes a rule's score. ``later``, a list: they are not asked now, but put on
+    it as one callable (taking the sync's side-by-side ``reads``), for the sync's second stage, the
+    checks, so the rules are saved first; without it they are asked before this returns.
     """
+    from app.services import sync_runs
     from app.services.mapping_catalogue import MappingCatalogue
     if check_mappings and catalogue is None:
         catalogue = MappingCatalogue(None, "")
@@ -1832,6 +1942,7 @@ def _process_rules(session, base_url, all_rules, check_mappings=True, catalogue=
             dv_tasks.append((i, r.get('space_id', 'default'), r))
 
     dv_results = {}
+    _t_step = _time.perf_counter()
     if dv_tasks:
         workers = min(10, len(dv_tasks))
         with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -1846,16 +1957,23 @@ def _process_rules(session, base_url, all_rules, check_mappings=True, catalogue=
                 except Exception:
                     dv_results[rule_idx] = None
         log_info(f"[perf] Resolved {len(dv_tasks)} data view lookups in parallel")
+        views = {str(r.get('data_view_id') or r.get('dataViewId')) for _i, _s, r in dv_tasks}
+        sync_runs.timed("Data views", (_time.perf_counter() - _t_step) * 1000,
+                        f"{len(dv_tasks)} rule(s), {len(views)} data view(s)")
 
     # A rule with no index patterns and no data view searches its space's default security indexes
     # (#129): read once per space that has one, and its fields are checked there.
     default_index: Dict[str, list] = {}
     if check_mappings and session is not None:
-        for space in sorted({str(r.get('space_id') or 'default') for r in all_rules if needs_default_index(r)}):
-            found = fetch_default_index(session, base_url, space)
-            if found:
-                default_index[space] = found
+        default_spaces = sorted({str(r.get('space_id') or 'default') for r in all_rules if needs_default_index(r)})
+        if default_spaces:
+            with sync_runs.step("Space default indexes", f"{len(default_spaces)} space(s)"):
+                for space in default_spaces:
+                    found = fetch_default_index(session, base_url, space)
+                    if found:
+                        default_index[space] = found
 
+    _t_own = _time.perf_counter()      # TIDE's own work on the rules (fields, checks, scores), timed apart from the calls
     rule_meta_list = []
     wanted_patterns = set()
     wanted_newest: Dict[str, set] = {}     # index pattern -> the timestamp fields rules search it by
@@ -1950,22 +2068,21 @@ def _process_rules(session, base_url, all_rules, check_mappings=True, catalogue=
                                "indices": clean_indices, "sample": sample,
                                "threat_indices": threat_indices, "threat_fields": threat_fields})
 
+    own_ms = (_time.perf_counter() - _t_own) * 1000
     if check_mappings and wanted_patterns:
+        t0 = _time.perf_counter()
         stats = catalogue.ensure(wanted_patterns, make_field_caps_fetcher(session, base_url, elasticsearch_url),
-                                 force=force_catalogue)
+                                 force=force_catalogue,
+                                 exists=make_index_exists_fetcher(session, base_url, elasticsearch_url))
+        absent = stats.get("absent", 0)     # known to match no index, and asked about in one request
         log_info(f"[perf] Field catalogue: {stats['cached']} cached, {stats['refreshed']} fetched, "
-                 f"{stats['failed']} failed of {stats['patterns']} index patterns")
-    if freshness is not None and wanted_newest:
-        t0 = _time.perf_counter()
-        stats = freshness.ensure(wanted_newest, make_newest_events_fetcher(session, base_url, elasticsearch_url))
-        log_info(f"[perf] Newest events: {stats['checked']} of {stats['searches']} searches answered, "
-                 f"{stats['failed']} failed, in {(_time.perf_counter() - t0) * 1000:.0f}ms")
-    if ingest_delay is not None and wanted_delay:
-        t0 = _time.perf_counter()
-        stats = ingest_delay.ensure(wanted_delay, make_ingest_delay_fetcher(session, base_url, elasticsearch_url))
-        log_info(f"[perf] Ingest delay: {stats['checked']} of {stats['searches']} index patterns measured, "
-                 f"{stats['failed']} failed, in {(_time.perf_counter() - t0) * 1000:.0f}ms")
+                 f"{absent} still without an index, {stats['failed']} failed of {stats['patterns']} index patterns")
+        sync_runs.timed("Field catalogue", (_time.perf_counter() - t0) * 1000,
+                        f"{stats['refreshed']} asked, {stats['cached']} kept, "
+                        + (f"{absent} still match no index, " if absent else "")
+                        + f"{stats['failed']} failed of {stats['patterns']} index patterns")
 
+    _t_own = _time.perf_counter()
     processed_rules = []
     wanted_fields: Dict[tuple, set] = {}    # (index pattern, timestamp field) -> fields enabled rules match on there
     for meta in rule_meta_list:
@@ -2089,12 +2206,54 @@ def _process_rules(session, base_url, all_rules, check_mappings=True, catalogue=
         rule_data.pop("field_facts", None)
         rule_data.pop("aux_facts", None)
         processed_rules.append(rule_data)
-    if field_data is not None and wanted_fields:
-        t0 = _time.perf_counter()
-        stats = field_data.ensure(wanted_fields, make_field_data_fetcher(session, base_url, elasticsearch_url),
-                                  force=force_catalogue)
-        log_info(f"[perf] Fields with data: {stats['cached']} cached, {stats['checked']} of {stats['searches']} searches "
-                 f"answered, {stats['failed']} failed, in {(_time.perf_counter() - t0) * 1000:.0f}ms")
+    sync_runs.timed("Rule fields and scores", own_ms + (_time.perf_counter() - _t_own) * 1000,
+                    f"{len(processed_rules)} rules, worked out by TIDE")
+
+    def data_checks(reads=None):
+        """The newest events, the ingest delay and the fields with data (Rule Monitoring), asked of
+        Elasticsearch and kept. The first two need nothing from each other, so both are asked for at once
+        (side_by_side) and kept in the order they always were; one read at a time, each is asked for
+        only when its turn comes."""
+        from app.services import side_by_side
+        reads = reads or side_by_side.ONE_AT_A_TIME
+        newest_fetch = delay_fetch = None
+        if freshness is not None and wanted_newest:
+            newest_fetch = _ahead(reads, make_newest_events_fetcher(session, base_url, elasticsearch_url), freshness,
+                                  wanted_newest)
+        if ingest_delay is not None and wanted_delay:
+            delay_fetch = _ahead(reads, make_ingest_delay_fetcher(session, base_url, elasticsearch_url), ingest_delay,
+                                 wanted_delay)
+        if freshness is not None and wanted_newest:
+            t0 = _time.perf_counter()
+            stats = freshness.ensure(wanted_newest, newest_fetch)
+            took = max((_time.perf_counter() - t0) * 1000, newest_fetch.ms)      # the read's own time, when asked ahead
+            log_info(f"[perf] Newest events: {stats['cached']} cached, {stats['checked']} of {stats['searches']} searches "
+                     f"answered, {stats['failed']} failed, in {took:.0f}ms")
+            sync_runs.timed("Newest events", took,
+                            f"{stats['checked']} of {stats['searches']} searches answered, {stats['cached']} kept, "
+                            f"{stats['failed']} failed")
+        if ingest_delay is not None and wanted_delay:
+            t0 = _time.perf_counter()
+            stats = ingest_delay.ensure(wanted_delay, delay_fetch)
+            took = max((_time.perf_counter() - t0) * 1000, delay_fetch.ms)
+            log_info(f"[perf] Ingest delay: {stats['checked']} of {stats['searches']} index patterns measured, "
+                     f"{stats['failed']} failed, in {took:.0f}ms")
+            sync_runs.timed("Ingest delay", took,
+                            f"{stats['checked']} of {stats['searches']} index patterns measured, {stats['failed']} failed")
+        if field_data is not None and wanted_fields:
+            t0 = _time.perf_counter()
+            stats = field_data.ensure(wanted_fields, make_field_data_fetcher(session, base_url, elasticsearch_url),
+                                      force=force_catalogue)
+            log_info(f"[perf] Fields with data: {stats['cached']} cached, {stats['checked']} of {stats['searches']} searches "
+                     f"answered, {stats['failed']} failed, in {(_time.perf_counter() - t0) * 1000:.0f}ms")
+            sync_runs.timed("Fields with data", (_time.perf_counter() - t0) * 1000,
+                            f"{stats['checked']} of {stats['searches']} searches answered, {stats['cached']} kept, "
+                            f"{stats['failed']} failed")
+
+    if later is None:
+        data_checks(reads)
+    else:
+        later.append(data_checks)
     return processed_rules
 
 
@@ -2152,7 +2311,7 @@ def _preferred(rules: list) -> dict:
 def fetch_detection_rules(kibana_url, api_key, spaces, check_mappings=True, catalogue=None,
                           elasticsearch_url=None, force_catalogue=False, search_time_history=None,
                           weights=None, siem_label="", freshness=None, field_data=None,
-                          ingest_delay=None):
+                          ingest_delay=None, reads=None, later=None):
     """Fetch detection rules from a single SIEM's Kibana instance.
 
     All connection parameters are mandatory and resolved per-tenant from
@@ -2178,6 +2337,10 @@ def fetch_detection_rules(kibana_url, api_key, spaces, check_mappings=True, cata
             match on (Rule Monitoring). Not checked when omitted.
         ingest_delay: ``IngestDelay`` for this SIEM: measure how late events reach the index patterns
             enabled rules search by @timestamp (Rule Monitoring). Not measured when omitted.
+        reads: ``side_by_side.Reads``: the pages of rules, the newest events and the ingest delay are
+            asked for through it, so several at once when it allows. One after another when omitted.
+        later: a list: the newest events, ingest delay and fields with data are put on it to ask
+            once the rules are saved (the sync's checks stage; ``_process_rules``), not asked now.
     """
     if not kibana_url or not api_key:
         log_error("fetch_detection_rules: kibana_url and api_key are required")
@@ -2212,9 +2375,136 @@ def fetch_detection_rules(kibana_url, api_key, spaces, check_mappings=True, cata
     MAX_PAGE_RETRIES = 3
     BACKOFF_S = (0.5, 1.0, 2.0)
 
+    from app.services import side_by_side, sync_runs
+    reads = reads or side_by_side.ONE_AT_A_TIME
+
+    def find_endpoint(space):
+        # Always use /s/{space}/api/... for every space, including
+        # 'default'. Vanilla Kibana accepts both /api/... and
+        # /s/default/api/... at the application layer, but reverse
+        # proxies / nginx ingresses fronting Kibana commonly route on
+        # the /s/<space>/ prefix and 404 the bare /api/... form.
+        # `test_elastic_connection_full` (the working test-button
+        # path) always uses /s/<space>/...; aligning sync onto the
+        # same shape eliminates the test-vs-sync divergence that
+        # caused 4.1.13's `0/0 rules` regression for default-only
+        # SIEMs. Do NOT special-case the literal string 'default'
+        # here -- CLAUDE.md §8.3 anti-pattern.
+        return f"{base_url}/s/{space}/api/detection_engine/rules/_find"
+
+    def read_page(space, page):
+        """One page of a space's rules: ``(response, its JSON, why it failed, the endpoint that failed, whether
+        a failure broke the paging)``. It only asks Kibana and reads the answer, so pages can be read side by
+        side (side_by_side); what the pages hold is put together below, in page order, by the caller."""
+        endpoint = find_endpoint(space)
+        if page == 1:
+            # Permanent visible proof of the URL being hit per
+            # (siem, space). One line per space per sync; matches
+            # the dry-run output from `diag_sync` section 9.
+            log_debug(
+                f"[sync url] GET {endpoint} (space={space!r})"
+            )
+        failure_reason = failure_endpoint = ""
+        page_fetch_failed = False
+
+        # Per-page retry with exponential backoff for transient 5xx /
+        # network errors. Fatal errors (4xx other than 429) break out
+        # immediately so the per-space drift counter sees the gap.
+        attempt = 0
+        res = None
+        last_err = None
+        while attempt < MAX_PAGE_RETRIES:
+            try:
+                res = session.get(
+                    endpoint,
+                    params={"page": page, "per_page": PAGE_SIZE, **PAGE_ORDER},
+                    timeout=60,
+                )
+                if res.status_code == 200:
+                    break
+                if res.status_code in (429,) or 500 <= res.status_code < 600:
+                    last_err = f"HTTP {res.status_code}"
+                    attempt += 1
+                    if attempt < MAX_PAGE_RETRIES:
+                        _time.sleep(BACKOFF_S[attempt - 1])
+                        continue
+                # Non-retryable
+                body_snip = ""
+                try:
+                    body_snip = (res.text or "")[:200].replace("\n", " ")
+                except Exception:
+                    body_snip = ""
+                failure_reason = (
+                    f"HTTP {res.status_code} (non-retryable)"
+                    + (f" body=\"{body_snip}\"" if body_snip else "")
+                )
+                failure_endpoint = endpoint
+                log_error(
+                    f"Failed to fetch from space '{space}' page {page}: "
+                    f"{failure_reason} url={endpoint}"
+                )
+                page_fetch_failed = True
+                break
+            except (requests.exceptions.ConnectionError,
+                    requests.exceptions.Timeout) as e:
+                # Capture the exact exception class + full message so
+                # the operator can tell `ReadTimeout` from
+                # `ConnectTimeout` from `RemoteDisconnected` from
+                # `ProtocolError` etc. Truncating to 120 chars (the
+                # pre-4.1.14 behaviour) hid all of that under a
+                # generic "network error" banner.
+                import traceback as _tb
+                last_err = f"{type(e).__name__}: {str(e)}"
+                log_debug(
+                    f"[sync exc] space={space!r} page={page} "
+                    f"attempt={attempt + 1}/{MAX_PAGE_RETRIES} "
+                    f"endpoint={endpoint}\n{_tb.format_exc()}"
+                )
+                attempt += 1
+                if attempt < MAX_PAGE_RETRIES:
+                    _time.sleep(BACKOFF_S[attempt - 1])
+                    continue
+                log_error(
+                    f"Network error fetching space '{space}' page {page} "
+                    f"after {MAX_PAGE_RETRIES} attempts: {last_err} url={endpoint}"
+                )
+                failure_reason = f"network: {last_err}"
+                failure_endpoint = endpoint
+                res = None
+                page_fetch_failed = True
+                break
+        data = res.json() if res is not None and res.status_code == 200 else None
+        return res, data, failure_reason, failure_endpoint, page_fetch_failed
+
+    def pages_after(space, first):
+        """The pages after a space's first that Kibana's total says it has, each started ahead: ``{page: read}``.
+        None when the first page didn't come back, or came back empty."""
+        _res, data, *_failure = first
+        if not data or not (data.get('data') or []):
+            return {}
+        try:
+            total = int(data.get('total', 0))
+        except (TypeError, ValueError):
+            total = 0
+        return {page: reads.submit(read_page, space, page) for page in range(2, -(-total // PAGE_SIZE) + 1)}
+
     try:
+        # Each space's first page is asked for at once; with more than one read at a time, so are the other
+        # pages of every space, as soon as its first page says how many there are. One at a time, a page is
+        # asked for only when the loop below comes to it, in the order it always was.
+        firsts = {space: reads.submit(read_page, space, 1) for space in spaces}
+        ahead: dict = {}
+        if reads.parallel > 1:
+            for space in spaces:
+                try:
+                    ahead[space] = pages_after(space, firsts[space].result())
+                except Exception:   # noqa: BLE001 - raised again below, where that page is read
+                    ahead[space] = {}
+
         # Loop through each Kibana space
         for space in spaces:
+            spent = 0.0        # what its pages took to read, whether or not they were read side by side
+            endpoint = find_endpoint(space)
             page = 1
             space_rules: list = []
             seen_objects: set = set()  # distinct rules (saved-object ids) so far, across all pages
@@ -2232,92 +2522,20 @@ def fetch_detection_rules(kibana_url, api_key, spaces, check_mappings=True, cata
             failure_endpoint: str = ""
 
             while True:
-                # Always use /s/{space}/api/... for every space, including
-                # 'default'. Vanilla Kibana accepts both /api/... and
-                # /s/default/api/... at the application layer, but reverse
-                # proxies / nginx ingresses fronting Kibana commonly route on
-                # the /s/<space>/ prefix and 404 the bare /api/... form.
-                # `test_elastic_connection_full` (the working test-button
-                # path) always uses /s/<space>/...; aligning sync onto the
-                # same shape eliminates the test-vs-sync divergence that
-                # caused 4.1.13's `0/0 rules` regression for default-only
-                # SIEMs. Do NOT special-case the literal string 'default'
-                # here -- CLAUDE.md §8.3 anti-pattern.
-                endpoint = f"{base_url}/s/{space}/api/detection_engine/rules/_find"
+                # The page's read: started ahead when it could be (its space's first page, and the pages
+                # Kibana's total promised), else made now.
                 if page == 1:
-                    # Permanent visible proof of the URL being hit per
-                    # (siem, space). One line per space per sync; matches
-                    # the dry-run output from `diag_sync` section 9.
-                    log_debug(
-                        f"[sync url] GET {endpoint} (space={space!r})"
-                    )
-
-                # Per-page retry with exponential backoff for transient 5xx /
-                # network errors. Fatal errors (4xx other than 429) break out
-                # immediately so the per-space drift counter sees the gap.
-                attempt = 0
-                res = None
-                last_err = None
-                while attempt < MAX_PAGE_RETRIES:
-                    try:
-                        res = session.get(
-                            endpoint,
-                            params={"page": page, "per_page": PAGE_SIZE, **PAGE_ORDER},
-                            timeout=60,
-                        )
-                        if res.status_code == 200:
-                            break
-                        if res.status_code in (429,) or 500 <= res.status_code < 600:
-                            last_err = f"HTTP {res.status_code}"
-                            attempt += 1
-                            if attempt < MAX_PAGE_RETRIES:
-                                _time.sleep(BACKOFF_S[attempt - 1])
-                                continue
-                        # Non-retryable
-                        body_snip = ""
-                        try:
-                            body_snip = (res.text or "")[:200].replace("\n", " ")
-                        except Exception:
-                            body_snip = ""
-                        failure_reason = (
-                            f"HTTP {res.status_code} (non-retryable)"
-                            + (f" body=\"{body_snip}\"" if body_snip else "")
-                        )
-                        failure_endpoint = endpoint
-                        log_error(
-                            f"Failed to fetch from space '{space}' page {page}: "
-                            f"{failure_reason} url={endpoint}"
-                        )
-                        page_fetch_failed = True
-                        break
-                    except (requests.exceptions.ConnectionError,
-                            requests.exceptions.Timeout) as e:
-                        # Capture the exact exception class + full message so
-                        # the operator can tell `ReadTimeout` from
-                        # `ConnectTimeout` from `RemoteDisconnected` from
-                        # `ProtocolError` etc. Truncating to 120 chars (the
-                        # pre-4.1.14 behaviour) hid all of that under a
-                        # generic "network error" banner.
-                        import traceback as _tb
-                        last_err = f"{type(e).__name__}: {str(e)}"
-                        log_debug(
-                            f"[sync exc] space={space!r} page={page} "
-                            f"attempt={attempt + 1}/{MAX_PAGE_RETRIES} "
-                            f"endpoint={endpoint}\n{_tb.format_exc()}"
-                        )
-                        attempt += 1
-                        if attempt < MAX_PAGE_RETRIES:
-                            _time.sleep(BACKOFF_S[attempt - 1])
-                            continue
-                        log_error(
-                            f"Network error fetching space '{space}' page {page} "
-                            f"after {MAX_PAGE_RETRIES} attempts: {last_err} url={endpoint}"
-                        )
-                        failure_reason = f"network: {last_err}"
-                        failure_endpoint = endpoint
-                        res = None
-                        page_fetch_failed = True
-                        break
+                    got = firsts[space]
+                    answer = got.result()
+                    if space not in ahead:
+                        ahead[space] = pages_after(space, answer)
+                else:
+                    got = ahead[space].pop(page, None) or reads.submit(read_page, space, page)
+                    answer = got.result()
+                spent += got.ms
+                res, data, reason, failed_at, failed = answer
+                if failed:
+                    page_fetch_failed, failure_reason, failure_endpoint = True, reason, failed_at
 
                 if res is None or res.status_code != 200:
                     # Page failed — bail out of this space; diagnostics will
@@ -2325,7 +2543,6 @@ def fetch_detection_rules(kibana_url, api_key, spaces, check_mappings=True, cata
                     # subtractive-delete pass for this (siem, space).
                     break
 
-                data = res.json()
                 rules = data.get('data', []) or []
                 if advertised_total < 0:
                     try:
@@ -2364,6 +2581,8 @@ def fetch_detection_rules(kibana_url, api_key, spaces, check_mappings=True, cata
 
             fetched = len(space_rules)
             objects = len(seen_objects)
+            sync_runs.timed(f"Reading rules: {space}", spent,
+                            f"{objects} rules in {page} page(s) of {PAGE_SIZE}")
 
             from app.services.rule_origins import is_prebuilt
             # ``space_rules`` can still hold the same rule twice (it appeared on two pages — see
@@ -2389,7 +2608,8 @@ def fetch_detection_rules(kibana_url, api_key, spaces, check_mappings=True, cata
             if duplicates:
                 _logger.warning(
                     f"{where}: Kibana holds {len(duplicates)} rule id(s) on more than one rule "
-                    f"({', '.join(d['rule_id'] for d in duplicates[:5])}{'…' if len(duplicates) > 5 else ''}); "
+                    f"({', '.join(rule_label(d['rules'][0]['name'], d['rule_id']) for d in duplicates[:5])}"
+                    f"{'…' if len(duplicates) > 5 else ''}); "
                     f"TIDE keeps one rule for each. See Diagnostics."
                 )
 
@@ -2459,7 +2679,7 @@ def fetch_detection_rules(kibana_url, api_key, spaces, check_mappings=True, cata
 
         processed_rules = _process_rules(session, base_url, all_rules, check_mappings, catalogue,
                                          elasticsearch_url, force_catalogue, search_time_history, weights,
-                                         freshness, field_data, ingest_delay)
+                                         freshness, field_data, ingest_delay, reads=reads, later=later)
         df = pd.DataFrame(processed_rules)
         # Stash per-space diagnostics so the orchestrator can scope its
         # subtractive-delete pass to fully-fetched (siem, space) pairs.
@@ -2854,14 +3074,18 @@ def get_exception_list_entries(list_id, source_space, session, base_url, namespa
 
 def _exception_list_entries(list_id, source_space, session, base_url, namespace_type="single"):
     """``get_exception_list_entries``, with why Kibana didn't give them: ``(items or None, errors.Failure
-    or None)``."""
+    or None)``. HTTP 404 (S404) is Kibana saying the list doesn't exist: a rule naming a deleted list,
+    which Rule Monitoring reports (rule_exceptions.keep), so it isn't logged as an error."""
     prefix = _space_api_prefix(base_url, source_space)
     items, page, per_page = [], 1, 100
     while True:
         response = session.get(f"{prefix}/api/exception_lists/items/_find", params={
             "list_id": list_id, "namespace_type": namespace_type or "single", "per_page": per_page, "page": page})
-        if response.status_code != 200:
+        if response.status_code == 404:
+            log_info(f"Kibana has no exception list {list_id} in {source_space} (HTTP 404)")
+        elif response.status_code != 200:
             log_error(f"Failed to get exception entries for {list_id}: {response.status_code}")
+        if response.status_code != 200:
             return None, errors.Failure(errors.answer_code("S", response.status_code),
                                         f"Kibana answered HTTP {response.status_code} for exception list {list_id}")
         data = response.json()
@@ -2909,15 +3133,22 @@ def create_exception_entry_in_target(exc_entry, list_id, target_space, session, 
 def create_exception_list_for_rule(exc_object, rule_name, source_space, target_space,
                                    source_session=None, source_base_url=None,
                                    target_session=None, target_base_url=None):
-    """Copy the exception list ``exc_object`` (get_exception_list) with every item, as a rule's own
-    list in ``target_space``: the reference for the rule's ``exceptions_list``, or None, leaving
-    nothing behind, when any part of it couldn't be copied."""
+    """Copy the exception list ``exc_object`` (get_exception_list), or several (a list of them), with
+    every item, as one list of the rule's own in ``target_space``: Kibana allows a rule one, so the
+    items of several are put in one, described as the rule's own list was (else as the first). Returns
+    the reference for the rule's ``exceptions_list``, or None, leaving nothing behind, when any part of
+    it couldn't be copied."""
     log_info(f"Creating exception list for {rule_name} in {target_space}")
-    items = get_exception_list_entries(exc_object.get("list_id"), source_space, session=source_session,
-                                       base_url=source_base_url, namespace_type=exc_object.get("namespace_type"))
-    if items is None:
-        return None
-    created = create_exception_list_in_target(exc_object, target_space, rule_name,
+    sources = exc_object if isinstance(exc_object, list) else [exc_object]
+    items = []
+    for source in sources:
+        read = get_exception_list_entries(source.get("list_id"), source_space, session=source_session,
+                                          base_url=source_base_url, namespace_type=source.get("namespace_type"))
+        if read is None:
+            return None
+        items += read
+    about = next((s for s in sources if s.get("type") == "rule_default"), sources[0])
+    created = create_exception_list_in_target(about, target_space, rule_name,
                                               session=target_session, base_url=target_base_url)
     if not created:
         return None
@@ -2973,7 +3204,7 @@ def create_detection_rule(
         response = session.post(url, json=rule)
         if response.status_code not in (200, 201):
             error_msg = f"HTTP {response.status_code}: {response.text[:200]}"
-            log_error(f"Failed to create rule: {error_msg}")
+            log_error(f"Failed to create rule {rule_label(rule.get('name'))} in {space}: {error_msg}")
             return False, error_msg, None
         
         data = response.json()
@@ -2981,7 +3212,7 @@ def create_detection_rule(
         log_info(f"Created rule '{rule.get('name')}' with ID {new_rule_id} in {space}")
         return True, f"Created rule '{rule.get('name')}'", new_rule_id
     except Exception as e:
-        log_error(f"Create rule failed: {e}")
+        log_error(f"Create rule {rule_label(rule.get('name'))} failed: {e}")
         return False, str(e), None
 
 
@@ -3025,7 +3256,8 @@ def duplicate_rule(rule_id: str, space: str, kibana_url: str, api_key: str,
     if response.status_code != 200 or not made:
         problems = attributes.get("errors") or []
         return False, (problems[0].get("message") if problems and problems[0].get("message") else _kibana_error(response)), None
-    log_info(f"Duplicated rule {rule_id} in {space} as {made[0].get('rule_id')} (exceptions: {exceptions})")
+    log_info(f"Duplicated rule {rule_label(live.get('name'), rule_id)} in {space} as {made[0].get('rule_id')} "
+             f"(exceptions: {exceptions})")
     return True, "", made[0]
 
 
@@ -3059,8 +3291,9 @@ def _put_rule(session, base_url: str, space: str, rule: dict, on_recreated=None)
     if not _is_decrypt_failure(response):
         return response, None
     rule_id = rule.get("rule_id")
-    _logger.warning("Rule %s has invalid API key credentials on target cluster (space %s). "  # nosemgrep: python.lang.security.audit.logging.logger-credential-leak.python-logger-credential-disclosure # the rule id and space, no key
-                    "Triggering _update_api_key refresh...", rule_id, space)
+    named = rule_label(rule.get("name"), rule_id)
+    _logger.warning("Rule %s has invalid API key credentials on target cluster (space %s). "  # nosemgrep: python.lang.security.audit.logging.logger-credential-leak.python-logger-credential-disclosure # the rule's name and space, no key
+                    "Triggering _update_api_key refresh...", named, space)
     try:
         existing = _lookup_rule_by_rule_id(session, base_url, space, rule_id)
     except Exception:
@@ -3073,12 +3306,12 @@ def _put_rule(session, base_url: str, space: str, rule: dict, on_recreated=None)
             retry = session.put(url, json=rule)
             if not _is_decrypt_failure(retry):
                 if retry.status_code in (200, 201):
-                    _logger.warning("Rule %s: API key refreshed in space %s and the update applied.", rule_id, space)  # nosemgrep: python.lang.security.audit.logging.logger-credential-leak.python-logger-credential-disclosure # the rule id and space, no key
+                    _logger.warning("Rule %s: API key refreshed in space %s and the update applied.", named, space)  # nosemgrep: python.lang.security.audit.logging.logger-credential-leak.python-logger-credential-disclosure # the rule's name and space, no key
                     return retry, "Its API key in Kibana couldn't be read, so TIDE refreshed it first."
                 return retry, None
         else:
             _logger.warning("Rule %s: _update_api_key failed in space %s: HTTP %s %s",  # nosemgrep: python.lang.security.audit.logging.logger-credential-leak.python-logger-credential-disclosure # Kibana's error text, which carries no key
-                            rule_id, space, refresh.status_code, (refresh.text or "")[:200])
+                            named, space, refresh.status_code, (refresh.text or "")[:200])
 
     # Fallback: delete and create again. Only with a copy of the rule as it is now, to put back if
     # the create fails, and never for an Elastic prebuilt rule (a create would make it a custom one).
@@ -3086,28 +3319,28 @@ def _put_rule(session, base_url: str, space: str, rule: dict, on_recreated=None)
         return response, None
     from app.services.rule_origins import is_prebuilt
     if is_prebuilt(existing):
-        _logger.warning("Rule %s is an Elastic prebuilt rule; not re-creating it in space %s.", rule_id, space)
+        _logger.warning("Rule %s is an Elastic prebuilt rule; not re-creating it in space %s.", named, space)
         return response, ("Its API key in Kibana can't be read and couldn't be refreshed. It is an Elastic "
                           "prebuilt rule, so TIDE didn't re-create it: reinstall it in Kibana.")
-    _logger.warning("Rule %s: refresh didn't fix the API key in space %s; deleting and re-creating it "  # nosemgrep: python.lang.security.audit.logging.logger-credential-leak.python-logger-credential-disclosure # the rule id and space, no key
-                    "under the same rule_id.", rule_id, space)
+    _logger.warning("Rule %s: refresh didn't fix the API key in space %s; deleting and re-creating it "  # nosemgrep: python.lang.security.audit.logging.logger-credential-leak.python-logger-credential-disclosure # the rule's name and space, no key
+                    "under the same rule_id.", named, space)
     deleted = session.delete(url, params={"rule_id": rule_id})
     if deleted.status_code not in (200, 204, 404):
         return deleted, None
     created = session.post(url, json=_creatable(rule))
     if created.status_code in (200, 201):
         new_id = (created.json() or {}).get("id")
-        _logger.warning("Rule %s re-created in space %s: Kibana id %s, was %s.", rule_id, space, new_id, saved_id)
+        _logger.warning("Rule %s re-created in space %s: Kibana id %s, was %s.", named, space, new_id, saved_id)
         if on_recreated and new_id:
             try:
                 on_recreated(saved_id, new_id)
             except Exception:
-                _logger.exception("Rule %s re-created, but TIDE couldn't update its own records", rule_id)
+                _logger.exception("Rule %s re-created, but TIDE couldn't update its own records", named)
         return created, ("Its API key in Kibana couldn't be read or refreshed, so TIDE deleted and "
                          "re-created it there (same rule ID, new Kibana ID).")
     restored = session.post(url, json=_creatable(existing))
     _logger.error("Rule %s: re-create failed in space %s (HTTP %s); putting the old rule back: HTTP %s.",
-                  rule_id, space, created.status_code, restored.status_code)
+                  named, space, created.status_code, restored.status_code)
     return created, (None if restored.status_code in (200, 201) else
                      "TIDE deleted it to re-create it, the create failed and so did putting it back: "
                      "restore it from TIDE's copy.")
@@ -3150,13 +3383,13 @@ def update_detection_rule(
         response, note = _put_rule(session, base_url, space, rule, on_recreated)
         if response.status_code not in (200, 201):
             error_msg = f"HTTP {response.status_code}: {response.text[:200]}" + (f" {note}" if note else "")
-            log_error(f"Failed to update rule: {error_msg}")
+            log_error(f"Failed to update rule {rule_label(rule.get('name'), rule_id)} in {space}: {error_msg}")
             return False, error_msg
 
-        log_info(f"Updated rule {rule_id} in {space}")
+        log_info(f"Updated rule {rule_label(rule.get('name'), rule_id)} in {space}")
         return True, f"Updated rule '{rule.get('name', rule_id)}'" + (f". {note}" if note else "")
     except Exception as e:
-        log_error(f"Update rule failed: {e}")
+        log_error(f"Update rule {rule_label(rule.get('name'), rule_id)} failed: {e}")
         return False, str(e)
 
 
@@ -3239,7 +3472,8 @@ def apply_rule_changes(
         except Exception as exc:
             return "error", f"Could not reach Kibana: {exc}. Check the rule in Kibana before trying again.", live
         if ok:
-            log_info(f"Re-created rule {rule_id} in {space} as {rule.get('type')}: {', '.join(sorted({*changes, *remove}))}")
+            log_info(f"Re-created rule {rule_label(rule.get('name'), rule_id)} in {space} as {rule.get('type')}: "
+                     f"{', '.join(sorted({*changes, *remove}))}")
         return ("updated", " ".join(filter(None, (note, switched))), live) if ok else ("error", note, live)
     try:
         response, note = _put_rule(session, base_url, space, rule, on_recreated)
@@ -3247,7 +3481,7 @@ def apply_rule_changes(
         return "error", f"Could not reach Kibana, so nothing was changed: {exc}", live
     if response.status_code not in (200, 201):
         return "error", _kibana_error(response) + (f" {note}" if note else ""), live
-    log_info(f"Updated rule {rule_id} in {space}: {', '.join(sorted({*changes, *remove}))}")
+    log_info(f"Updated rule {rule_label(rule.get('name'), rule_id)} in {space}: {', '.join(sorted({*changes, *remove}))}")
     return "updated", " ".join(filter(None, (note, switched))), live
 
 
@@ -3305,7 +3539,8 @@ def _retype_rule(session, base_url: str, space: str, rule: dict, live: dict, on_
             try:
                 on_recreated(live.get("id"), new_id, why=why)
             except Exception:
-                _logger.exception("Rule %s re-created, but TIDE couldn't update its own records", rule["rule_id"])
+                _logger.exception("Rule %s re-created, but TIDE couldn't update its own records",
+                                  rule_label(rule.get("name"), rule["rule_id"]))
 
     created = session.post(url, json={**_creatable(rule), "exceptions_list": exceptions(rule)})
     if created.status_code in (200, 201):
@@ -3323,7 +3558,7 @@ def _retype_rule(session, base_url: str, space: str, rule: dict, live: dict, on_
                             "under the same rule ID.")
         return False, f"{refused} TIDE put the rule back as it was.", None
     _logger.error("Rule %s: re-create as %s failed in space %s, and putting it back failed: HTTP %s",
-                  rule["rule_id"], now, space, restored.status_code)
+                  rule_label(rule.get("name"), rule["rule_id"]), now, space, restored.status_code)
     return False, (f"{refused} TIDE had deleted the rule to create it again, and putting it back failed too "
                    f"({_kibana_error(restored)}): restore it from TIDE's copy."), None
 
@@ -3374,13 +3609,13 @@ def restore_detection_rule(
                 return True, f"'{rule.get('name')}' already exists in {space}; nothing to recreate", saved
         if response.status_code not in (200, 201):
             error_msg = f"HTTP {response.status_code}: {response.text[:200]}"
-            log_error(f"Failed to restore rule: {error_msg}")
+            log_error(f"Failed to restore rule {rule_label(rule.get('name'))} in {space}: {error_msg}")
             return False, error_msg, None
         saved = (response.json() or {}).get("id")
         log_info(f"Restored rule '{rule.get('name')}' in {space} (disabled)")
         return True, f"Recreated '{rule.get('name')}' in {space}, disabled", saved
     except Exception as e:
-        log_error(f"Restore rule failed: {e}")
+        log_error(f"Restore rule {rule_label(rule.get('name'))} failed: {e}")
         return False, str(e), None
 
 
@@ -3834,10 +4069,12 @@ def promote_rule_to_production(rule_data, source_space="staging", target_space="
             if exact:
                 target_existing_id = exact.get("rule_id") or exact.get("id")
     
-    # Exception lists: each is copied, with every item, as the copy's own. A list shared by every space
-    # (agnostic, such as Elastic Defend's) stays as it is while the copy stays on the same Kibana. One
-    # that can't be copied stops here, before anything is created, so no exception is lost. One Kibana
-    # doesn't have in the source space is left out (NO_SUCH_LIST).
+    # Exception lists: the copy gets one list of its own holding every item of the rule's lists (its own
+    # and those shared in its space: Kibana allows a rule one list of its own, so two can't both be
+    # copied as one each). A list shared by every space (agnostic, such as Elastic Defend's) stays as it
+    # is while the copy stays on the same Kibana. One that can't be read or copied stops here, before
+    # anything is created, so no exception is lost. One Kibana doesn't have in the source space is left
+    # out (NO_SUCH_LIST).
     original_lists = list(rule.get("exceptions_list") or [])
     made_lists, missing_lists = [], []
 
@@ -3846,7 +4083,7 @@ def promote_rule_to_production(rule_data, source_space="staging", target_space="
             delete_exception_list(made["list_id"], target_space, tgt_session, tgt_base)
 
     if original_lists:
-        new_exceptions = []
+        new_exceptions, to_copy = [], []
         for exception in original_lists:
             if src_base == tgt_base and exception.get("namespace_type") == "agnostic":
                 new_exceptions.append(exception)
@@ -3857,15 +4094,20 @@ def promote_rule_to_production(rule_data, source_space="staging", target_space="
             if exc_obj is NO_SUCH_LIST:
                 missing_lists.append(exception.get("list_id"))
                 continue
-            new_exc = exc_obj and create_exception_list_for_rule(
-                exc_obj, rule_name, source_space, target_space,
+            if not exc_obj:
+                return False, (f'its exception list "{exception.get("list_id")}" couldn\'t be copied to '
+                               f"{target_space}, so nothing was changed.")
+            to_copy.append(exc_obj)
+        if to_copy:
+            new_exc = create_exception_list_for_rule(
+                to_copy, rule_name, source_space, target_space,
                 source_session=src_session, source_base_url=src_base,
                 target_session=tgt_session, target_base_url=tgt_base,
             )
             if not new_exc:
-                _drop_made_lists()
-                return False, (f'its exception list "{(exc_obj or {}).get("name") or exception.get("list_id")}" '
-                               f"couldn't be copied to {target_space}, so nothing was changed.")
+                named = ", ".join(f'"{x.get("name") or x.get("list_id")}"' for x in to_copy)
+                return False, (f"its exception list{'s' if len(to_copy) > 1 else ''} {named} couldn't be copied to "
+                               f"{target_space}, so nothing was changed.")
             made_lists.append(new_exc)
             new_exceptions.append(new_exc)
         rule["exceptions_list"] = new_exceptions

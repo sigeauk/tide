@@ -8,10 +8,11 @@ are the moment it is sent, so detection rules that look at the last few minutes 
 really happened is kept in original_timestamp, and the scenario and the replay in botes.scenario and
 botes.replay.run_id.
 
-Events go to data streams logs-<dataset>-<namespace> (a simulation's own namespace), or to one index
-for a private check. An index template (ecs.index_template) types them; its retention deletes what is
-older, so a replay that is never cleared away still goes. A replay is started by a person and runs in
-the thread that calls run(); stop() ends it early.
+Events go to data streams <prefix>-<dataset>-<namespace> (a simulation's own namespace, under the index
+prefix its Sim Admin chose: simlogs unless they changed it, so the SIEM's other rules, which search
+logs-*, never see them), or to one index for a private check. An index template (ecs.index_template)
+types them; its retention deletes what is older, so a replay that is never cleared away still goes. A
+replay is started by a person and runs in the thread that calls run(); stop() ends it early.
 """
 
 from __future__ import annotations
@@ -34,6 +35,27 @@ RETENTION = "7d"            # replayed data older than this is deleted by its da
 MAX_EPS = 2000              # events a second a replay sends at most, unless told otherwise
 TEMPLATE_PRIORITY = 250     # above Elastic's own logs-*-* template
 NAMESPACE_RX = re.compile(r"[a-z0-9_]{1,40}")     # a data stream namespace may hold no "-"
+DEFAULT_PREFIX = "simlogs"  # the index prefix a simulation's data streams take unless its Sim Admin changes it
+LEGACY_PREFIX = "logs"      # that of a simulation started before the prefix could be chosen
+PREFIX_RX = re.compile(r"[a-z0-9][a-z0-9_]{0,39}")   # nor may the prefix: it is the stream name's first part
+
+
+def check_prefix(prefix: str) -> str:
+    """The index prefix, or a ValueError saying what one may be."""
+    if not PREFIX_RX.fullmatch(prefix or ""):
+        raise ValueError(f"'{prefix}' can't be an index prefix: it is lower-case letters, digits and _, "
+                         f"such as {DEFAULT_PREFIX}")
+    return prefix
+
+
+def streams(prefix: str, namespace: str) -> str:
+    """Every data stream of a namespace, as an index pattern: <prefix>-*-<namespace>."""
+    return f"{prefix}-*-{namespace}"
+
+
+def stream(prefix: str, dataset: str, namespace: str) -> str:
+    """One dataset's data stream in a namespace: <prefix>-<dataset>-<namespace>."""
+    return f"{prefix}-{dataset}-{namespace}"
 
 
 class ElasticError(RuntimeError):
@@ -76,13 +98,31 @@ def template_name(target: str) -> str:
     return f"tide-sim-{target}"
 
 
+def taken(es: Elastic, prefix: str, namespace: str) -> list[str]:
+    """What the SIEM already has that a simulation's data under this index prefix and namespace would
+    share: the data streams, indexes and aliases its pattern matches (hidden or closed too), and an index
+    template of the namespace's name. Its template would shape what the pattern matches, and cleaning it
+    up deletes the pattern's data streams and the template, so a simulation isn't started while any is
+    there (a chosen namespace such as "default", with the prefix logs, is the SIEM's own data)."""
+    pattern = streams(check_prefix(prefix), namespace)
+    found = es.call("GET", f"/_resolve/index/{pattern}", f"look for data under {pattern}",
+                    params={"expand_wildcards": "all"}, ok=(200, 404))
+    names = [x["name"] for kind in ("data_streams", "indices", "aliases") for x in found.get(kind) or [] if x.get("name")]
+    template = es.call("GET", f"/_index_template/{template_name(namespace)}", "look for the simulation's template",
+                       ok=(200, 404))
+    if template.get("index_templates"):
+        names.append(f"the index template {template_name(namespace)}")
+    return names
+
+
 def install_template(es: Elastic, *, namespace: str | None = None, index: str | None = None,
-                     retention: str = RETENTION) -> str:
-    """Install the component template and the index template for a namespace's data streams (deleting
-    what is older than retention) or for one index; returns the index template's name."""
+                     prefix: str = DEFAULT_PREFIX, retention: str = RETENTION) -> str:
+    """Install the component template and the index template for a namespace's data streams under an
+    index prefix (deleting what is older than retention) or for one index; returns the index template's
+    name."""
     if bool(namespace) == bool(index):
         raise ValueError("A template is for a namespace or for one index: give one")
-    pattern = index or f"logs-*-{namespace}"
+    pattern = index or streams(check_prefix(prefix), namespace)
     name = template_name(index or namespace)
     es.call("PUT", f"/_component_template/{ecs.COMPONENT}", "install the simulation mappings",
             json_body=ecs.component_template())
@@ -92,12 +132,12 @@ def install_template(es: Elastic, *, namespace: str | None = None, index: str | 
     return name
 
 
-def make_streams(es: Elastic, segments: list["Segment"], namespace: str) -> list[str]:
+def make_streams(es: Elastic, segments: list["Segment"], namespace: str, prefix: str = DEFAULT_PREFIX) -> list[str]:
     """Make, empty, each data stream a replay of these segments writes to, before it sends anything,
     so a data view on them has their fields (@timestamp among them) from the start. Kibana finds no
     fields for a pattern that matches no index, and a Discover opened then shows no histogram until it
     is reloaded. One that is there already is left as it is. Returns the streams' names."""
-    names = sorted({f"logs-{ecs.dataset(f.source).ds}-{namespace}" for seg in segments for f in seg.files})
+    names = sorted({stream(prefix, ecs.dataset(f.source).ds, namespace) for seg in segments for f in seg.files})
     for name in names:
         try:
             es.call("PUT", f"/_data_stream/{name}", f"make the data stream {name}")
@@ -107,18 +147,19 @@ def make_streams(es: Elastic, segments: list["Segment"], namespace: str) -> list
     return names
 
 
-def remove_data(es: Elastic, namespace: str) -> list[str]:
-    """Delete a namespace's data streams and its index template; returns the streams deleted."""
+def remove_data(es: Elastic, namespace: str, prefix: str) -> list[str]:
+    """Delete a namespace's data streams under an index prefix, and its index template; returns the
+    streams deleted."""
     if not NAMESPACE_RX.fullmatch(namespace or ""):
         raise ValueError(f"'{namespace}' isn't a namespace (lower-case letters, digits and _)")
-    pattern = f"logs-*-{namespace}"
+    pattern = streams(check_prefix(prefix), namespace)
     body = es.call("GET", f"/_data_stream/{pattern}", f"list {pattern}", ok=(200, 404))
-    streams = [d["name"] for d in body.get("data_streams", [])]
-    if streams:
-        es.call("DELETE", f"/_data_stream/{','.join(streams)}", f"delete {pattern}")
+    names = [d["name"] for d in body.get("data_streams", [])]
+    if names:
+        es.call("DELETE", f"/_data_stream/{','.join(names)}", f"delete {pattern}")
     es.call("DELETE", f"/_index_template/{template_name(namespace)}", f"delete the index template for {pattern}",
             ok=(200, 404))
-    return streams
+    return names
 
 
 def remove_index(es: Elastic, index: str) -> None:
@@ -155,8 +196,8 @@ def plan(scenarios: list[packs.Scenario], noise: str, keys: list[str] | None = N
 def events(segments: list[Segment]):
     """(original time, dataset key, line, scenario) for every event, segment after segment, in time order."""
     for seg in segments:
-        streams = [packs.read_pack_file(f, seg.start, seg.end) for f in seg.files]
-        for t, key, line in heapq.merge(*streams, key=lambda item: item[0]):
+        readers = [packs.read_pack_file(f, seg.start, seg.end) for f in seg.files]
+        for t, key, line in heapq.merge(*readers, key=lambda item: item[0]):
             yield t, key, line, seg.scenario
 
 
@@ -191,14 +232,15 @@ class Replay:
     """One replay: run() sends it (blocking), stop() ends it early, progress says how far it is."""
 
     def __init__(self, es: Elastic, segments: list[Segment], *, namespace: str | None = None,
-                 index: str | None = None, speed: float = 10.0, max_eps: float = MAX_EPS, max_gap: float = 5.0,
-                 batch_size: int = 500, workers: int = 2, slim: bool = False, loop: int = 1,
+                 index: str | None = None, prefix: str = DEFAULT_PREFIX, speed: float = 10.0, max_eps: float = MAX_EPS,
+                 max_gap: float = 5.0, batch_size: int = 500, workers: int = 2, slim: bool = False, loop: int = 1,
                  on_progress: Callable[[dict], None] | None = None):
         if bool(namespace) == bool(index):
             raise ValueError("A replay goes to a namespace's data streams or to one index: give one")
         if namespace and not NAMESPACE_RX.fullmatch(namespace):
             raise ValueError(f"'{namespace}' isn't a namespace (lower-case letters, digits and _)")
         self.es, self.segments, self.namespace, self.index = es, segments, namespace, index
+        self.prefix = check_prefix(prefix)
         self.speed, self.max_eps, self.max_gap = speed, max_eps, max_gap
         self.batch_size, self.workers, self.slim, self.on_progress = batch_size, max(workers, 1), slim, on_progress
         self.run_id = uuid.uuid4().hex[:8]
@@ -213,7 +255,7 @@ class Replay:
         self._stop.set()
 
     def target(self, ds: ecs.Dataset) -> str:
-        return self.index or f"logs-{ds.ds}-{self.namespace}"
+        return self.index or stream(self.prefix, ds.ds, self.namespace)
 
     def document(self, t: datetime, key: str, record: dict, now: datetime, scenario: str) -> dict:
         ds = ecs.dataset(key)

@@ -1,8 +1,10 @@
 {#
-  One simulation, for a Sim Admin (api.simulations._detail, _panel): its state; its figures; its space in
-  Kibana, Add players, Add scenario and End (then Clean up, Clear); its Scenarios, each with what was
-  made for it, its replays (how far each has got, Stop and Cancel) and Replay again…, with a ⋮ for a
-  part it wasn't given; its Activity; what it set up In TIDE; the Board; its Rules and their alerts.
+  One simulation, for a Sim Admin (api.simulations._detail, _panel): its state; its figures, with where its
+  data is and its actions beside them (its space in Kibana, Add players, Add scenario and End, then Clean
+  up, Clear); then a card each: its Scenarios, each with what was made for it, its replays (how far each
+  has got, Stop and Cancel) and Replay again…, with a ⋮ for a part it wasn't given; its Activity, beside
+  what it set up In TIDE and the Board; its Rules and their alerts. The cards fold, as they were left
+  (the page's store; they sit straight under it, as app.js restores only those).
 
   While something is under way (``poll``) it asks simulation_live for what changed: the parts that
   change (figures, each scenario's logs, activity, in TIDE, board, rules) are swapped out of band, so a
@@ -11,8 +13,9 @@
 #}
 {% from "macros/icons.html" import icon %}
 {% from "macros/menu.html" import more_button %}
+{% from "components/window_ui.html" import section_head %}
 {% set s, oob = sim, false %}
-<section class="card card-padded card-mb sys-section" id="sim-{{ s.id }}" data-fold="detail" aria-label="Simulation">
+<section class="sim-run" id="sim-{{ s.id }}" aria-label="Simulation" data-fold-store="tide.simulationsFolds">
     {% if poll %}<div hidden data-live-poll hx-get="/api/simulations/{{ s.id }}/live?v={{ version }}" hx-trigger="every {{ poll }}"
                       hx-target="#sim-detail" hx-swap="none"></div>{% endif %}
     <div class="sys-section__head">
@@ -21,11 +24,11 @@
             {% include "partials/simulation_state.html" %}
         </h2>
     </div>
-    <div class="sys-section__body">
-        {% if note %}<div class="alert alert-success">{{ note }}</div>{% endif %}
-        {% if error %}<div class="alert alert-danger">{{ error }}</div>{% endif %}
-        {% if s.state == 'failed' and s.error %}<div class="alert alert-danger">Could not run it: {{ s.error }}</div>{% endif %}
+    {% if note %}<div class="alert alert--banner alert-success">{{ note }}</div>{% endif %}
+    {% if error %}<div class="alert alert--banner alert-danger">{{ error }}</div>{% endif %}
+    {% if s.state == 'failed' and s.error %}<div class="alert alert--banner alert-danger">Could not run it: {{ s.error }}</div>{% endif %}
 
+    <div class="sim-run__top">
         {% include "partials/simulation_now.html" %}
 
         {% if can_run %}
@@ -69,69 +72,89 @@
             {% endif %}
         </div>
         {% endif %}
+    </div>
 
-        {% if cleanup_lines %}<p class="text-secondary text-sm">{{ cleanup_lines | join('; ') }}.</p>{% endif %}
+    {% if cleanup_lines %}<p class="text-secondary text-sm">{{ cleanup_lines | join('; ') }}.</p>{% endif %}
 
-        <h3 class="sim-subhead">Scenarios</h3>
-        <div class="sys-table-wrap">
-        <table class="rules-table sim-scenarios">
-            <thead><tr><th>Scenario</th><th>What it has</th><th>Logs</th><th class="sim-scenarios__actions"><span class="sr-only">Actions</span></th></tr></thead>
-            <tbody>
-            {% for row in rows %}
-            {% set p = row.part %}
-            <tr>
-                <td>{{ row.label }}</td>
-                <td>
-                    {% if p.state == 'setting_up' and not p.interrupted %}{{ icon('loader', '13', 'spin') }} Making its rules and setting it up…
-                    {% elif p.interrupted %}<span class="text-warning">A restart cut its set-up off</span>
-                    {% else %}{{ row.made | join(' · ') or ('Logs only' if p.logs else 'Nothing yet') }}{% endif %}
-                </td>
-                <td>{% include "partials/simulation_logs.html" %}</td>
-                <td class="sim-scenarios__actions">
-                    {% if can_run and opened and p.state != 'setting_up' %}
-                    <div class="sim-row-actions">
-                        {% if row.scenario and row.scenario.ready %}
-                        <button name="Replay Again" type="button" class="btn btn-secondary btn-sm"
-                                hx-get="/api/simulations/{{ s.id }}/scenarios/{{ p.scenario }}/replay" hx-target="#modal-container" hx-swap="innerHTML"
-                                title="Replay its logs again, stamped now, so rules made or fixed since see them">{{ icon('rotate-ccw', '14') }} Replay again…</button>
-                        {% endif %}
-                        {% if row.missing %}
-                        <div class="rh-more" data-more>
-                            {{ more_button('Scenario actions', title="Give it what it wasn't given when it was added", attrs='name="Scenario Actions"') }}
-                            <div class="rh-more__menu" role="menu" hidden>
-                                {% for part in row.missing %}
-                                {% set label, ico, ask = part_items[part] %}
-                                <button name="{{ label | title }}" type="button" role="menuitem" class="rh-more__item"
-                                        hx-post="/api/simulations/{{ s.id }}/scenarios/{{ p.scenario }}/parts" hx-vals='{"part": "{{ part }}"}'
-                                        hx-target="#sim-detail" hx-swap="innerHTML" hx-confirm="{{ ask.format(name=row.label) }}">
-                                    {{ icon(ico, '15') }}<span>{{ label }}</span>
-                                </button>
-                                {% endfor %}
+    <section class="card card-padded sys-section" data-fold="run-scenarios" aria-label="Scenarios">
+        {{ section_head('Scenarios', 'crosshair') }}
+        <div class="sys-section__body">
+            <div class="sys-table-wrap">
+            <table class="rules-table sim-scenarios">
+                <thead><tr><th>Scenario</th><th>What it has</th><th>Logs</th><th class="sim-scenarios__actions"><span class="sr-only">Actions</span></th></tr></thead>
+                <tbody>
+                {% for row in rows %}
+                {% set p = row.part %}
+                <tr class="rule-row">
+                    <td>{{ row.label }}</td>
+                    <td>
+                        {% if p.state == 'setting_up' and not p.interrupted %}{{ icon('loader', '13', 'spin') }} Making its rules and setting it up…
+                        {% elif p.interrupted %}<span class="text-warning">A restart cut its set-up off</span>
+                        {% else %}{{ row.made | join(' · ') or ('Logs only' if p.logs else 'Nothing yet') }}{% endif %}
+                    </td>
+                    <td>{% include "partials/simulation_logs.html" %}</td>
+                    <td class="sim-scenarios__actions">
+                        {% if can_run and opened and p.state != 'setting_up' %}
+                        <div class="sim-row-actions">
+                            {% if row.scenario and row.scenario.ready %}
+                            <button name="Replay Again" type="button" class="btn btn-secondary btn-sm"
+                                    hx-get="/api/simulations/{{ s.id }}/scenarios/{{ p.scenario }}/replay" hx-target="#modal-container" hx-swap="innerHTML"
+                                    title="Replay its logs again, stamped now, so rules made or fixed since see them">{{ icon('rotate-ccw', '14') }} Replay again…</button>
+                            {% endif %}
+                            {% if row.missing %}
+                            <div class="rh-more" data-more>
+                                {{ more_button('Scenario actions', title="Give it what it wasn't given when it was added", attrs='name="Scenario Actions"') }}
+                                <div class="rh-more__menu" role="menu" hidden>
+                                    {% for part in row.missing %}
+                                    {% set label, ico, ask = part_items[part] %}
+                                    <button name="{{ label | title }}" type="button" role="menuitem" class="rh-more__item"
+                                            hx-post="/api/simulations/{{ s.id }}/scenarios/{{ p.scenario }}/parts" hx-vals='{"part": "{{ part }}"}'
+                                            hx-target="#sim-detail" hx-swap="innerHTML" hx-confirm="{{ ask.format(name=row.label) }}">
+                                        {{ icon(ico, '15') }}<span>{{ label }}</span>
+                                    </button>
+                                    {% endfor %}
+                                </div>
                             </div>
+                            {% endif %}
                         </div>
                         {% endif %}
-                    </div>
-                    {% endif %}
-                </td>
-            </tr>
-            {% endfor %}
-            </tbody>
-        </table>
+                    </td>
+                </tr>
+                {% endfor %}
+                </tbody>
+            </table>
+            </div>
         </div>
+    </section>
 
-        <h3 class="sim-subhead">Activity</h3>
-        {% include "partials/simulation_activity.html" %}
-
-        <h3 class="sim-subhead">In TIDE</h3>
-        {% include "partials/simulation_in_tide.html" %}
-
-        <h3 class="sim-subhead">Board</h3>
-        <div id="sim-admin-board-{{ s.id }}">
-            {% set me = none %}
-            {% include "partials/simulation_board.html" %}
+    <section class="card card-padded sys-section sim-run__tall" data-fold="run-activity" aria-label="Activity">
+        {{ section_head('Activity', 'activity') }}
+        <div class="sys-section__body">
+            {% include "partials/simulation_activity.html" %}
         </div>
+    </section>
 
-        <h3 class="sim-subhead">Rules</h3>
-        {% include "partials/simulation_rules.html" %}
-    </div>
+    <section class="card card-padded sys-section sim-run__half" data-fold="run-in-tide" aria-label="In TIDE">
+        {{ section_head('In TIDE', 'layers') }}
+        <div class="sys-section__body">
+            {% include "partials/simulation_in_tide.html" %}
+        </div>
+    </section>
+
+    <section class="card card-padded sys-section sim-run__half" data-fold="run-board" aria-label="Board">
+        {{ section_head('Board', 'users') }}
+        <div class="sys-section__body">
+            <div id="sim-admin-board-{{ s.id }}">
+                {% set me = none %}
+                {% include "partials/simulation_board.html" %}
+            </div>
+        </div>
+    </section>
+
+    <section class="card card-padded sys-section" data-fold="run-rules" aria-label="Rules">
+        {{ section_head('Rules', 'shield-alert') }}
+        <div class="sys-section__body">
+            {% include "partials/simulation_rules.html" %}
+        </div>
+    </section>
 </section>

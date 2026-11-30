@@ -28,6 +28,8 @@ import re
 from datetime import datetime
 from typing import Any, Dict, Iterable, List, Optional, Set
 
+from app.log import client_label
+
 logger = logging.getLogger(__name__)
 
 CONFIRM_ORPHANS = "delete_orphan_files"
@@ -149,7 +151,7 @@ def delete_client(db, client_id: str, confirm: str, actor, data_dir: Optional[st
         _close(os.path.join(data_dir, db_filename))
     gone = _remove(files)
     for f in gone["kept"]:
-        logger.warning("Deleted client %s, but could not delete %s: %s", client_id, f["file"], f["error"])
+        logger.warning("Deleted client %s, but could not delete %s: %s", client_label(client), f["file"], f["error"])
     try:
         audit_log("client_deleted", actor_id=getattr(actor, "id", None),
                   actor_username=getattr(actor, "username", None), client=client_id, client_name=client.get("name"),

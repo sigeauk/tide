@@ -25,6 +25,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+from app.log import rule_label, siem_label
+from app.services.rule_facts import object_id_sql, ready
+
 logger = logging.getLogger(__name__)
 
 RECORD = "pending_actions.json"
@@ -132,7 +135,7 @@ def finish(db, entry: Dict[str, Any], user_id: Optional[str] = None, username: O
     except Exception as exc:  # noqa: BLE001 - Kibana has changed: keep what TIDE still has to do
         error = summary(exc)
         logger.exception("%s for rule %s in %s/%s, but TIDE couldn't record it", describe(entry),
-                         entry["rule_id"], entry["siem_id"], entry["space"])
+                         rule_label(entry.get("name"), entry["rule_id"]), siem_label(entry["siem_id"]), entry["space"])
         add(entry, error)
         return 202, pending_message(entry, error), (entry["rule_id"], entry["siem_id"], entry["space"])
     remove(entry)
@@ -141,7 +144,7 @@ def finish(db, entry: Dict[str, Any], user_id: Optional[str] = None, username: O
         try:
             sync_single_rule(db, entry["client_id"], *key, entry.get("user_id"), entry.get("username") or "system")
         except Exception:  # noqa: BLE001 - the next sync reads it instead
-            logger.warning("Rule %s: re-reading it from Kibana failed", key[0], exc_info=True)
+            logger.warning("Rule %s: re-reading it from Kibana failed", rule_label(entry.get("name"), key[0]), exc_info=True)
     return 200, message, key
 
 
@@ -180,7 +183,7 @@ def finish_for_sync(db, client_id: str, records: Iterable[Dict[str, Any]], stage
         status, message, _key = finish(db, entry, refresh=False)
         if status == 200:
             done += 1
-            logger.info("At sync, finished: %s (rule %s)", describe(entry), entry["rule_id"])
+            logger.info("At sync, finished: %s (rule %s)", describe(entry), rule_label(entry.get("name"), entry["rule_id"]))
         else:
             from app.services import sync_runs
             sync_runs.step_failed("Finishing a change made in Kibana", message)
@@ -221,8 +224,9 @@ def _take_new_identity(db, entry: Dict[str, Any], old: Key, new_id: str, object_
             rule_origins.record(conn, old, "elastic", entry["elastic_id"], "first_seen",
                                 entry.get("username") or "TIDE", version=entry.get("version"))
         if object_id:
+            ready(conn)
             conn.execute("DELETE FROM detection_rules WHERE rule_id = ? AND siem_id = ? AND space = ? "
-                         "AND json_extract_string(raw_data, '$.id') = ?", [new_id, siem_id, space, object_id])
+                         f"AND {object_id_sql()} = ?", [new_id, siem_id, space, object_id])
     db.rekey_rule(rule_id, new_id, siem_id, space, object_id=object_id)
 
 

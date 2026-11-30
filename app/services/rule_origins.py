@@ -32,6 +32,9 @@ import json
 import logging
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+from app.log import client_label
+from app.services import rule_facts
+
 logger = logging.getLogger(__name__)
 
 DDL = """
@@ -66,7 +69,9 @@ _ready: set = set()     # database files whose rule_origins table is current, th
 
 
 def ensure(conn) -> None:
-    """Create ``rule_origins`` (and any column added since) once per database file per process."""
+    """Create ``rule_origins`` (and any column added since) once per database file per process, and make sure
+    detection_rules has the facts' columns this module reads (rule_facts.ready)."""
+    rule_facts.ready(conn)
     path = conn.execute(
         "SELECT path FROM duckdb_databases() WHERE database_name = current_database()").fetchone()
     key = path[0] if path else None
@@ -74,8 +79,24 @@ def ensure(conn) -> None:
         return
     conn.execute(DDL)
     conn.execute("ALTER TABLE rule_origins ADD COLUMN IF NOT EXISTS convert_options VARCHAR")
+    # What the rule was last compared with its Elastic update as, and found to differ (note_compared).
+    conn.execute("ALTER TABLE rule_origins ADD COLUMN IF NOT EXISTS compared_as VARCHAR")
     if key:
         _ready.add(key)
+
+
+def note_compared(conn, compared: Iterable[Tuple[Key, str]]) -> None:
+    """Remember, for each ``(key, mark)``, that the rule was compared with its Elastic update and differs from
+    it: ``mark`` (rule_updates.compared_as) is the rule, the update and the TIDE that compared them, as one
+    value. While it stays the same the comparison would say the same, so a sync doesn't make it again."""
+    rows = [(k[0], k[1], k[2], mark) for k, mark in compared if mark]
+    if not rows:
+        return
+    conn.execute(
+        "UPDATE rule_origins SET compared_as = k.m FROM (SELECT unnest(?::VARCHAR[]) AS r, unnest(?::VARCHAR[]) AS s, "
+        "unnest(?::VARCHAR[]) AS sp, unnest(?::VARCHAR[]) AS m) k "
+        "WHERE rule_origins.rule_id = k.r AND rule_origins.siem_id = k.s AND rule_origins.space = k.sp",
+        [[r[0] for r in rows], [r[1] for r in rows], [r[2] for r in rows], [r[3] for r in rows]])
 
 
 def _write(conn, values: Dict[str, Any]) -> None:
@@ -332,41 +353,60 @@ def holds_elastic_id(conn, client_id: str, key: Key, rule) -> bool:
     return bool(elastic_id_held(conn, raw, key[0]))
 
 
-# ``is_prebuilt`` on detection_rules.raw_data.
-PREBUILT_SQL = ("(COALESCE(TRY_CAST(json_extract_string(raw_data, '$.immutable') AS BOOLEAN), false) "
-                "OR COALESCE(json_extract_string(raw_data, '$.rule_source.type') = 'external', false))")
+# ``is_prebuilt`` of a detection_rules row, from its facts (rule_facts; its JSON if they aren't worked out).
+PREBUILT_SQL = rule_facts.prebuilt_sql()
+# The Elastic version a rule carries ($.version).
+_VERSION_SQL = "TRY_CAST(json_extract_string({raw}, '$.version') AS INTEGER)"
 
-# A rule's portable id and whether Kibana installed it as one of Elastic's prebuilt rules.
-_SYNCED = f"""
+# A rule's portable id and whether Kibana installed it as one of Elastic's prebuilt rules, of every rule,
+# or of the rules a key list names ({scope}: _scope).
+_SYNCED_SCOPED = f"""
     SELECT rule_id, siem_id, space,
            COALESCE(NULLIF(kibana_rule_id, ''), rule_id) AS portable,
            {PREBUILT_SQL} AS prebuilt,
-           TRY_CAST(json_extract_string(raw_data, '$.version') AS INTEGER) AS installed_version
-    FROM detection_rules
+           {rule_facts.col_sql("rule_version", _VERSION_SQL)} AS installed_version
+    FROM detection_rules WHERE {{scope}}
 """
+_SYNCED = _SYNCED_SCOPED.format(scope="true")
 _NO_ORIGIN = ("NOT EXISTS (SELECT 1 FROM rule_origins o WHERE o.rule_id = d.rule_id "
               "AND o.siem_id = d.siem_id AND o.space = d.space)")
 
 
-def backfill(conn) -> int:
-    """Record the origin of synced rules that have none yet, matched by their portable rule id:
-    Elastic's prebuilt rules (by how Kibana installed them), copies under an Elastic or Sigma rule's
-    own id. Their upstream revision is taken as the bundled one now (``first_seen``), except a copy
-    that carries an older Elastic version than the bundled one (copied from an older prebuilt rule),
-    which is known by that version. Needs the tenant DB's pooled connection (the reference DB
-    attached). Returns how many were added."""
+def _scope(keys: Optional[Iterable[Key]], alias: str = "") -> Tuple[str, list]:
+    """A condition picking the detection_rules rows ``keys`` names (every row when None), and its parameters."""
+    if keys is None:
+        return "true", []
+    keys = sorted({(str(r), str(s), str(sp)) for r, s, sp in keys})
+    a = f"{alias}." if alias else ""
+    return (f"EXISTS (SELECT 1 FROM (SELECT unnest(?::VARCHAR[]) AS r, unnest(?::VARCHAR[]) AS s, "
+            f"unnest(?::VARCHAR[]) AS sp) x WHERE x.r = {a}rule_id AND x.s = {a}siem_id AND x.sp = {a}space)",
+            [[k[0] for k in keys], [k[1] for k in keys], [k[2] for k in keys]])
+
+
+def backfill(conn, keys: Optional[Iterable[Key]] = None) -> int:
+    """Record the origin of synced rules that have none yet (of ``keys``, or every one), matched by their
+    portable rule id: Elastic's prebuilt rules (by how Kibana installed them), copies under an Elastic or
+    Sigma rule's own id. Their upstream revision is taken as the bundled one now (``first_seen``), except a
+    copy that carries an older Elastic version than the bundled one (copied from an older prebuilt rule),
+    which is known by that version. Reads the rules' facts (rule_facts), not their JSON. Needs the tenant
+    DB's pooled connection (the reference DB attached). Returns how many were added."""
     ensure(conn)
     tables = {r[0] for r in conn.execute("SELECT table_name FROM duckdb_tables()").fetchall()}
     if "detection_rules" not in tables:
         return 0
-    before = conn.execute("SELECT COUNT(*) FROM rule_origins").fetchone()[0]
+    keys = None if keys is None else list(keys)
+    if keys is not None and not keys:
+        return 0
+    scope, params = _scope(keys)
+    synced = _SYNCED_SCOPED.format(scope=scope)
+    before = conn.execute("SELECT COUNT(*) FROM rule_origins").fetchall()[0][0]
     # A rule recorded as prebuilt that Kibana now holds as a custom rule (a copy TIDE made before
     # 6.2.2 kept its source's flag) is known by its version like any other copy.
     conn.execute(f"""
-        UPDATE rule_origins o SET prebuilt = false FROM ({_SYNCED}) d
+        UPDATE rule_origins o SET prebuilt = false FROM ({synced}) d
         WHERE o.rule_id = d.rule_id AND o.siem_id = d.siem_id AND o.space = d.space
           AND COALESCE(o.prebuilt, false) AND NOT d.prebuilt
-    """)
+    """, params)
     if "elastic_rules_index" in tables:
         conn.execute(f"""
             INSERT INTO rule_origins (rule_id, siem_id, space, origin, upstream_id, upstream_version,
@@ -376,19 +416,19 @@ def backfill(conn) -> int:
                    CASE WHEN d.prebuilt OR d.installed_version < e.version THEN NULL ELSE e.content_hash END,
                    CASE WHEN d.prebuilt OR d.installed_version < e.version THEN NULL ELSE e.updated END,
                    d.prebuilt, 'first_seen', 'TIDE'
-            FROM ({_SYNCED}) d LEFT JOIN elastic_rules_index e ON e.rule_id = d.portable
+            FROM ({synced}) d LEFT JOIN elastic_rules_index e ON e.rule_id = d.portable
             WHERE (d.prebuilt OR e.rule_id IS NOT NULL) AND {_NO_ORIGIN}
-        """)
+        """, params)
         # A copy of an Elastic rule taken as the bundled revision when first seen, though it carries
         # an older Elastic version (made from an older prebuilt rule): compare it by version.
         conn.execute(f"""
             UPDATE rule_origins o SET upstream_version = d.installed_version, upstream_hash = NULL,
                    upstream_date = NULL
-            FROM ({_SYNCED}) d
+            FROM ({synced}) d
             WHERE o.rule_id = d.rule_id AND o.siem_id = d.siem_id AND o.space = d.space
               AND o.origin = 'elastic' AND NOT COALESCE(o.prebuilt, false) AND o.recorded_how = 'first_seen'
               AND o.upstream_hash IS NOT NULL AND d.installed_version < o.upstream_version
-        """)
+        """, params)
     sigma_cols = {r[0] for r in conn.execute(
         "SELECT column_name FROM duckdb_columns() WHERE table_name = 'sigma_rules_index'").fetchall()}
     if "content_hash" in sigma_cols:
@@ -397,25 +437,28 @@ def backfill(conn) -> int:
                                       upstream_date, prebuilt, recorded_how, recorded_by)
             SELECT d.rule_id, d.siem_id, d.space, 'sigma', s.rule_id, s.content_hash, s.modified,
                    false, 'first_seen', 'TIDE'
-            FROM ({_SYNCED}) d JOIN sigma_rules_index s ON s.rule_id = d.portable
+            FROM ({synced}) d JOIN sigma_rules_index s ON s.rule_id = d.portable
             WHERE {_NO_ORIGIN}
-        """)
+        """, params)
         # Rules converted from Sigma before TIDE recorded origins: Kibana gave them ids of their
         # own, so they are known by the Sigma title they kept, with Sigma's ATT&CK tags. Which
         # revision they were made from is not known, only when they were made (upstream_date).
+        created = rule_facts.col_sql("rule_created", "json_extract_string({raw}, '$.created_at')", "d")
+        tags = rule_facts.col_sql("rule_tags", "json_extract_string({raw}, '$.tags')", "d")
+        scope_d, params_d = _scope(keys, "d")
         conn.execute(f"""
             INSERT INTO rule_origins (rule_id, siem_id, space, origin, upstream_id, upstream_date,
                                       prebuilt, recorded_how, recorded_by)
             SELECT d.rule_id, d.siem_id, d.space, 'sigma', s.rule_id,
-                   TRY_CAST(left(json_extract_string(d.raw_data, '$.created_at'), 10) AS DATE),
+                   TRY_CAST(left({created}, 10) AS DATE),
                    false, 'matched', 'TIDE'
             FROM detection_rules d
             JOIN (SELECT rule_id, title FROM sigma_rules_index
                   QUALIFY count(*) OVER (PARTITION BY lower(trim(title))) = 1) s
               ON lower(trim(s.title)) = lower(trim(d.name))
-            WHERE json_extract_string(d.raw_data, '$.tags') ILIKE '%"attack.%' AND {_NO_ORIGIN}
-        """)
-    return conn.execute("SELECT COUNT(*) FROM rule_origins").fetchone()[0] - before
+            WHERE {scope_d} AND {tags} ILIKE '%"attack.%' AND {_NO_ORIGIN}
+        """, params_d)
+    return conn.execute("SELECT COUNT(*) FROM rule_origins").fetchall()[0][0] - before
 
 
 # ── Is there a newer upstream version? ─────────────────────────────────────────────────────────
@@ -455,11 +498,11 @@ def filter_values(values: Iterable[str]) -> List[str]:
                 out.append(v)
     return out
 
-_STATUS_SQL = """
+_STATUS_SQL = f"""
     SELECT o.rule_id, o.siem_id, o.space, o.origin, o.upstream_id, o.upstream_version, o.upstream_hash,
            o.upstream_date, o.prebuilt, o.parent_rule_id, o.parent_siem_id, o.parent_space,
            o.recorded_how, o.recorded_by, o.recorded_at,
-           TRY_CAST(json_extract_string(d.raw_data, '$.version') AS INTEGER) AS installed_version,
+           {rule_facts.col_sql("rule_version", _VERSION_SQL, "d")} AS installed_version,
            e.version AS e_version, e.stack_versions AS e_stacks, e.content_hash AS e_hash,
            e.status AS e_status, e.name AS e_name,
            e.updated AS e_date, s.content_hash AS s_hash, s.status AS s_status, s.title AS s_name,
@@ -542,6 +585,7 @@ def _status(row: Dict[str, Any], running: Optional[str] = None) -> Dict[str, Any
         "upstream_id": row["upstream_id"], "name": name, "prebuilt": bool(row["prebuilt"]),
         "from_version": from_version, "to_version": to_version, "installed_version": row["installed_version"],
         "from_date": row["upstream_date"], "to_date": to_date,
+        "to_hash": row["e_hash"] if elastic else row["s_hash"],     # the bundled rule's content, as a hash
         "parent": ((row["parent_rule_id"], row["parent_siem_id"], row["parent_space"])
                    if row["parent_rule_id"] else None),
         "recorded_how": row["recorded_how"], "recorded_by": row["recorded_by"], "recorded_at": row["recorded_at"],
@@ -630,22 +674,25 @@ def record_for_client(db, client_id: str, key: Key, origin: str, upstream_id: st
 
 
 def backfill_tenant(db, client_id: str, keys: Optional[Iterable[Key]] = None) -> int:
-    """``backfill`` on one tenant's DB, then ``rule_updates.settle_unchanged`` (of ``keys``, or
-    all), so a sync never flags an Elastic update that changes nothing. Returns how many origins
-    were added; never raises (a sync must not fail over it)."""
+    """``backfill`` on one tenant's DB, then ``rule_updates.settle_unchanged``, both of ``keys`` (a
+    one-rule sync's rule) or all, so a sync never flags an Elastic update that changes nothing. A full
+    sync passes no keys: a rule gets its origin when the rules built into TIDE change too, not only when
+    it does; the comparisons ``settle_unchanged`` has made already aren't made again. Returns how many
+    origins were added; never raises (a sync must not fail over it)."""
     from app.services import rule_updates, sync_runs
     from app.services.tenant_manager import tenant_context_for
+    keys = None if keys is None else list(keys)
     try:
         with tenant_context_for(client_id):
             with db.get_connection() as conn:
-                added = backfill(conn)
+                added = backfill(conn, keys)
                 try:
                     rule_updates.settle_unchanged(conn, keys)
                 except Exception as exc:
-                    logger.exception("Settling unchanged Elastic updates failed for client %s", client_id)
+                    logger.exception("Settling unchanged Elastic updates failed for client %s", client_label(client_id))
                     sync_runs.step_failed("Elastic updates check", exc)
                 return added
     except Exception as exc:
-        logger.exception("Rule origin backfill failed for client %s", client_id)
+        logger.exception("Rule origin backfill failed for client %s", client_label(client_id))
         sync_runs.step_failed("Rule origins", exc)
         return 0

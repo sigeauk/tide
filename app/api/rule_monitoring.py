@@ -14,6 +14,7 @@ from fastapi.responses import HTMLResponse
 
 from app.api.deps import ActiveClient, DbDep, RequireUser
 from app.services import gitlab_issues, rule_alerts, rule_issues
+from app.log import rule_label, siem_label
 
 logger = logging.getLogger(__name__)
 
@@ -88,7 +89,8 @@ def page_context(db, client_id: str, params, user=None) -> Dict[str, Any]:
         "show_options": list(rule_issues.SHOW),
         "group_options": list(rule_issues.GROUPS),
         "stale_days": rule_issues.STALE_DAYS,
-        "can_fix": not user or user.can_write("page:rules"),
+        "can_fix": not user or user.can_write("rules"),
+        "can_tune": not user or user.can_write("tuning"),     # mute, unmute and raise issues (#133)
         # What every request from the page sends along: the filter bar's fields only (a dialog's
         # fields can share their names: the Mute dialog's issue, cause).
         "filter_include": ", ".join(f"#rmon-filters [name='{n}']" for n in
@@ -147,6 +149,19 @@ def _changed(message: str, request: Optional[Request] = None, db=None, client_id
         {"rmonChanged": None, "showToast": {"message": message, "type": "success"}})})
 
 
+def _muted(conn, key: tuple) -> str:
+    """A rule mute's key (``rule_issues.mute_from``) as a log line says it: the rule by its name, where,
+    and for which problem."""
+    rule_id, siem_id, space, issue, cause = key
+    try:
+        row = conn.execute("SELECT name FROM detection_rules WHERE rule_id = ? AND siem_id = ? AND space = ?",
+                           [rule_id, siem_id, space]).fetchone()
+    except Exception:  # noqa: BLE001 - the mute stands; the line names the rule by its id
+        row = None
+    problem = f"{issue}: {cause}" if issue and cause else issue or "every problem"
+    return f"the rule {rule_label(row[0] if row else '', rule_id)} in {siem_label(siem_id)}/{space} for {problem}"
+
+
 def _cause_of(params) -> List[tuple]:
     """The cause keys a Mute dialog names: ``cause_siem_ids`` (comma-separated, the SIEM records of
     one cluster), with the issue, cause and space."""
@@ -200,7 +215,7 @@ async def mute(request: Request, db: DbDep, user: RequireUser, client_id: Active
         return HTMLResponse('<p class="inline-error">Could not mute it: that rule or issue is not known.</p>', status_code=400)
     with db.get_connection() as conn:
         rule_issues.mute(conn, key, note, actor)
-    logger.info("Rule Monitoring: %s muted the rule %s", actor, key)
+        logger.info("Rule Monitoring: %s muted %s", actor, _muted(conn, key))
     return _changed("Rule muted for this problem until you unmute it." if key[3]
                     else "Rule muted for every problem, now and later, until you unmute it.", request, db, client_id, form)
 
@@ -227,7 +242,7 @@ async def unmute_rule(request: Request, db: DbDep, user: RequireUser, client_id:
         return HTMLResponse("", status_code=400)
     with db.get_connection() as conn:
         rule_issues.unmute(conn, key)
-    logger.info("Rule Monitoring: %s unmuted the rule %s", user.label if user else "Unknown", key)
+        logger.info("Rule Monitoring: %s unmuted %s", user.label if user else "Unknown", _muted(conn, key))
     return _changed("Rule unmuted.", request, db, client_id, form)
 
 
@@ -282,7 +297,8 @@ async def set_window(request: Request, db: DbDep, user: RequireUser, client_id: 
         df.set_window(conn, siem_ids, pattern, hours, str(form.get("note") or ""), actor)
     scopes = [(s, sp) for s, sp in db.get_client_siem_scopes(client_id) or [] if s in siem_ids]
     await run_in_threadpool(rule_issues.refresh_tenant, db, client_id, scopes)
-    logger.info("Rule Monitoring: %s set new data expected in %s on %s to %s", actor, pattern, siem_ids,
+    logger.info("Rule Monitoring: %s set new data expected in %s on %s to %s", actor, pattern,
+                ", ".join(siem_label(s) for s in siem_ids),
                 "the client's" if hours is None else hours)
     return _changed(f"{pattern}: " + (
         f"new data is expected every {df.hours_text(df.default_hours(db, client_id))}, as for the client." if hours is None
@@ -481,7 +497,9 @@ async def raise_gitlab_issue(request: Request, db: DbDep, user: RequireUser, cli
         else:
             gitlab_issues.record(conn, link, issue, title, _keys(sel["nodes"]), user.label if user else "TIDE")
     logger.info("Rule Monitoring: %s raised GitLab issue %s#%s for %s", user.label if user else "TIDE",
-                link["project"], issue["iid"], f"the rule {sel['rule_key']}" if sel["rule"] else f"{sel['causes']} cause(s)")
+                link["project"], issue["iid"],
+                f"the rule {rule_label(getattr(sel['rule'], 'name', ''), sel['rule_key'][0])} in "
+                f"{siem_label(sel['rule_key'][1])}/{sel['rule_key'][2]}" if sel["rule"] else f"{sel['causes']} cause(s)")
     to = (f", assigned to {escape(issue['assignee_name'] or issue['assignee'])}" if issue.get("assignee")
           else ". GitLab didn't assign it: that person may no longer be able to see the project" if assignee_id else "")
     return _gitlab_done(request, f'Raised <a href="{escape(issue["web_url"] or "")}" target="_blank" rel="noopener">'
@@ -498,8 +516,8 @@ async def gitlab_members(request: Request, db: DbDep, user: RequireUser, client_
     members, error = [], ""
     link = next((p for p in gitlab_issues.usable_projects(db, client_id)
                  if p["id"] == request.query_params.get("link_id")), None)
-    if user and not user.can_write("page:rules"):
-        error = "assigning needs the right to change Rule Health."
+    if user and not user.can_write("tuning"):
+        error = "assigning needs write access to Rule Tuning."
     elif link:
         try:
             members = await run_in_threadpool(gitlab.project_members, link)

@@ -14,26 +14,29 @@ A simulation is started and ended by a **Sim Admin**: a role beside Admin, Analy
 
 - **Run** starts simulations and lists the client's, newest first. Choose a row to open it below the list.
 - **Dashboard** shows how a simulation's players are doing: each player's score over time, the **Board**, how each question went, by its number with its words on hover (how many solved it, who first, the hints taken and the wrong answers), and how many alerts each rule raised. It updates itself while the simulation runs.
-- **Answers** shows a simulation's questions, each with its answer (in blue), the searches that find it in that simulation's data (each in a box named for its language, KQL, ES|QL or EQL, and coloured as a rule's query is), and what its rules do with that step. Players never see the notes on the rules.
+- **Answers** shows each of a simulation's scenarios with its story, as its players read it, then its questions, each with its answer (in blue), the searches that find it in that simulation's data (each in a box named for its language, KQL, ES|QL or EQL, and coloured as a rule's query is), and what its rules do with that step. Players never see the notes on the rules.
   - **Save in Kibana** saves a question's KQL and ES|QL searches in the simulation's space, named after the question, so they open in Discover on the simulation's data and its time so far. Saving them again replaces them, and cleaning the simulation up deletes them with its space. Discover can't save an EQL search; copy it into the Correlation tab of a Timeline in Kibana instead.
 
-**Dashboard** and **Answers** open on the simulation that is running, or the latest; **Simulation** above them picks another. A simulation you start shows there straight away. Their sections, and each question on **Answers**, fold by their heading, and stay as you left them.
+**Dashboard** and **Answers** open on the simulation that is running, or the latest; **Simulation** above them picks another. A simulation you start shows there straight away. Their sections, each question on **Answers**, and each scenario where a simulation has several, fold by their heading, and stay as you left them.
 
 ### Start a simulation
 
 Under **Start a simulation**:
 
 1. **SIEM**: which Elastic SIEM to make the simulation's space on. Any Elastic SIEM set up in TIDE with its Elasticsearch URL, its Kibana URL and an API key can be chosen (see [What its API key needs](#what-its-api-key-needs)); the client doesn't need to be linked to it, as the simulation's space becomes one of the client's destinations (once a scenario makes its rules or is set up in TIDE).
-2. **Scenario**: the attack to start with. You can add more once it runs (see [Adding scenarios](#adding-scenarios)).
-3. **What to do** with it, all ticked to begin with:
+2. **Index prefix**: how the simulation's logs are named on the SIEM, `simlogs` unless you change it. Its logs go to data streams such as `simlogs-iis.access-sim1a2b3c4d`, and its rules, index template and data view use those names alone. Your own rules mostly search `logs-*`, so they don't see the simulation's events and raise no alerts in your other spaces. Use lower-case letters, digits and `_`, and avoid a prefix starting with `logs`, which those rules would see.
+3. **Space name**: the name of the simulation's Kibana space, as your players see it in Kibana. Left empty, it is *Simulation:* and its scenario's name. Its id, in the space's links, is `sim-` and the simulation's id either way.
+4. **Namespace**: the end of the simulation's data stream names, `sim` and the simulation's id unless you change it: with `exercise1`, its logs go to `simlogs-iis.access-exercise1`. Use lower-case letters, digits and `_`. Cleaning the simulation up deletes its data streams and template there, so TIDE won't start it under a namespace your SIEM already has data in, or that another simulation's logs still use.
+5. **Scenario**: the attack to start with. You can add more once it runs (see [Adding scenarios](#adding-scenarios)).
+6. **What to do** with it, all ticked to begin with:
    - **Replay its logs** into the simulation's space;
    - **Make its rules in the simulation's space**, the detection rules that watch for it;
    - **Set it up in TIDE**: its baseline, systems and threat actor, as below;
    - **Show its questions to the players**.
-4. **Noise**: how much ordinary traffic the attack hides in. *Quiet* is the attack window alone; *Normal* adds the routine events of the same minutes; *Busy* also adds the half hour either side, and the same network's traffic from earlier that day, so the attack is harder to find.
-5. **Speed**: how many times faster than it happened. At 10, an hour of the attack takes six minutes; at 0 it goes as fast as your SIEM takes it.
-6. **Players**: the client's users who answer its questions. You can start with none and add them while it runs (see [Adding players](#adding-players)).
-7. **Start simulation**.
+7. **Noise**: how much ordinary traffic the attack hides in. *Quiet* is the attack window alone; *Normal* adds the routine events of the same minutes; *Busy* also adds the half hour either side, and the same network's traffic from earlier that day, so the attack is harder to find.
+8. **Speed**: how many times faster than it happened. At 10, an hour of the attack takes six minutes; at 0 it goes as fast as your SIEM takes it.
+9. **Players**: the client's users who answer its questions. You can start with none and add them while it runs (see [Adding players](#adding-players)).
+10. **Start simulation**.
 
 TIDE makes a Kibana space for the simulation on the SIEM, with a data view on its own logs. Then it does what you ticked: it makes the scenario's detection rules, which search only the simulation's own logs, sets the scenario up in the client, and replays the attack into the space once its rules are there to see it. Your players see the space with the Kibana access they already have, so give them access to every space, or add the simulation's space to their Kibana roles.
 
@@ -113,7 +116,7 @@ Fix the two rules (the second with **Use the default index**), **Deploy** or **C
 
 ## Playing a simulation
 
-**Simulation** appears in the sidebar as soon as a simulation you are a player in starts, and goes when it ends. While it sets up you can read the questions; answers open when the replay starts. It has two tabs: **Questions** shows each scenario's story, **Open the space in Kibana**, and its questions, each of which folds by its text and stays as you left it; **Dashboard** shows each player's score over time, the **Board**, and how many players have solved each question.
+**Simulation** appears in the sidebar as soon as a simulation you are a player in starts, and goes when it ends. While it sets up you can read the questions; answers open when the replay starts. It has two tabs: **Questions** has **Open the space in Kibana** beside the simulation's name, then each scenario's story and its questions, each of which folds by its text and stays as you left it (where there are several scenarios, each folds by its name too); **Dashboard** shows each player's score over time, the **Board**, and how many players have solved each question.
 
 When the Sim Admin adds a scenario with its questions while you play, they appear at the end of **Questions** within a few seconds, marked new; anything you are typing stays as it is.
 
@@ -126,7 +129,7 @@ When the Sim Admin adds a scenario with its questions while you play, they appea
 
 A simulation uses the SIEM's own API key (the one set up with it in **Integrations**). On top of what TIDE needs for its rules, it needs:
 
-- in Elasticsearch: `manage_index_templates`, and on `logs-*-sim*`: `create_index`, `auto_configure`, `write`, `read`, `view_index_metadata` and `delete_index`;
+- in Elasticsearch: `manage_index_templates`, and on `simlogs-*`: `create_index`, `auto_configure`, `write`, `read`, `view_index_metadata` and `delete_index`. With another **Index prefix**, the same on `<prefix>-*`; a simulation started before the prefix could be chosen has its logs on `logs-*-sim*`, which its clean-up still needs `view_index_metadata` and `delete_index` on;
 - in Kibana: to manage spaces, and to create data views and detection rules in them.
 
 A simulation that can't do one of these stops and says what it couldn't do; ending it and cleaning it up removes only what it had made.

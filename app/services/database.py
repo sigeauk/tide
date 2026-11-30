@@ -26,6 +26,8 @@ from app.models.threats import ThreatActor, ThreatLandscapeMetrics
 
 import logging
 
+from app.log import rule_label, siem_label, client_label
+
 logger = logging.getLogger(__name__)
 
 _CONN_ERROR_LOCK = Lock()
@@ -152,7 +154,7 @@ def in_validated_range(rule, lo: Optional[datetime], hi: Optional[datetime], sta
 
 
 # Schema version for migrations
-SCHEMA_VERSION = 116
+SCHEMA_VERSION = 120
 
 # The per-client role that opens Diagnostics for that client. Only a super admin can grant or
 # revoke it (set_user_roles(grant_support=...)).
@@ -161,6 +163,11 @@ SUPPORT_ROLE = "SUPPORT"
 # (decided 2026-11-22). Only a super admin can grant or revoke it, as SUPPORT.
 SIM_ADMIN_ROLE = "SIM_ADMIN"
 SUPER_ADMIN_ROLES = (SUPPORT_ROLE, SIM_ADMIN_ROLE)     # roles only a super admin grants or revokes
+# The roles Keycloak's Role mapping gives (#133, app.services.keycloak_roles): a starting role, and the
+# clients a mapping names, for an account its first sign-in makes. After that a user's clients and roles
+# are TIDE's alone. SUPPORT and SIM_ADMIN stay a super admin's to grant.
+KEYCLOAK_ROLES = ("ADMIN", "ENGINEER", "ANALYST")
+SSO_PROVIDERS = ("keycloak", "hybrid")
 
 # Default colours offered (and auto-assigned) for a linked SIEM+space destination -- distinct
 # from each other at a glance, and legible as small dots/pills in both light and dark themes.
@@ -265,6 +272,22 @@ def rule_json_keys(raw_data) -> Tuple[str, Optional[str], str, Optional[datetime
     language = raw_data.get("language")
     return (str(raw_data.get("rule_id") or ""), (str(language) if language is not None else None),
             str(raw_data.get("type") or ""), kibana_utc(raw_data.get("updated_at")))
+
+
+# A rule's score detail: its own column (app.services.rule_facts.KEPT), else inside its JSON for a row stored
+# before it moved there (rule_facts.fill moves it at start-up).
+SCORE_DETAIL_SQL = "COALESCE(score_detail, CAST(json_extract(raw_data, '$.score_detail') AS VARCHAR))"
+
+
+def _loads_dict(value) -> Optional[Dict[str, Any]]:
+    """A JSON object (text or already a dict) as a dict; None for anything else."""
+    if isinstance(value, dict):
+        return value
+    try:
+        found = json.loads(value) if value else None
+    except (TypeError, ValueError):
+        return None
+    return found if isinstance(found, dict) else None
 
 
 def kibana_utc(value) -> Optional[datetime]:
@@ -4390,7 +4413,132 @@ class DatabaseService:
             self._set_schema_version(conn, 116)
             logger.info("Migration 116: a technique's coverage can be a hunt.")
 
+        # ── Migration 117: a destination's colour from its Kibana space (7.1.5, #132) ──
+        # client_siem_map (shared catalog; each client DB's copy follows by SELECT *): whether the
+        # destination takes its colour from its space in Kibana, read when it is saved and at each
+        # sync, rather than the one chosen in TIDE. Off for every existing row. Additive only.
+        if current_version < 117:
+            conn.execute("ALTER TABLE client_siem_map ADD COLUMN IF NOT EXISTS color_from_kibana BOOLEAN DEFAULT false")
+            self._set_schema_version(conn, 117)
+            logger.info("Migration 117: a destination can take its colour from Kibana.")
+
+        # ── Migration 118: Role Templates by permission group (7.1.5, #133) ──
+        # role_access replaces role_permissions' page-by-page Read and Write boxes: one access (none,
+        # read, write) per client, role (ENGINEER, ANALYST, SIM_ADMIN) and group (permissions.GROUPS).
+        # Each existing client keeps what it had: a group takes the lowest access its pages had, a page
+        # with no row left out; where they differed, role_access_upgrade says so for Diagnostics.
+        # role_access_defaults is what new clients start with. role_permissions is kept, renamed
+        # role_permissions_legacy, and nothing reads it.
+        if current_version < 118:
+            self.migrate_role_access(conn)
+            self._set_schema_version(conn, 118)
+            logger.info("Migration 118: Role Templates by permission group.")
+
+        # ── Migration 119: Keycloak's Role mapping (7.1.5, #133) ──
+        # keycloak_role_mappings: a Keycloak group (or realm role) gives a starting role (ADMIN, ENGINEER
+        # or ANALYST); keycloak_mapping_clients: the clients, if any, it puts a new account on with it.
+        # keycloak_seen_names: the groups and realm roles sign-ins carried, offered when a mapping is
+        # added. keycloak_user_defaults: the starting role each user's groups give, ticked when an admin
+        # adds them to a client. All start empty, so nothing changes until a mapping is added.
+        if current_version < 119:
+            self.ensure_keycloak_mapping_tables(conn)
+            self._set_schema_version(conn, 119)
+            logger.info("Migration 119: Keycloak's Role mapping.")
+
+        # ── Migration 120: a mapping's clients are optional (7.1.5, #133) ──
+        # Before 7.1.5 shipped, a mapping was one row per client (keycloak_role_mappings.client_id) and set
+        # roles at every sign-in. Such rows become one mapping per group and role, with its clients.
+        if current_version < 120:
+            self.reshape_keycloak_mappings(conn)
+            self._set_schema_version(conn, 120)
+            logger.info("Migration 120: Keycloak's Role mapping by group, its clients optional.")
+
         logger.info(f"Migrations complete. Schema v{SCHEMA_VERSION}")
+
+    @staticmethod
+    def ensure_keycloak_mapping_tables(conn) -> None:
+        """Migrations 119 and 120 (shared DB). Idempotent."""
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS keycloak_role_mappings (
+                id VARCHAR PRIMARY KEY DEFAULT (gen_random_uuid()::VARCHAR), kc_name VARCHAR NOT NULL,
+                role_id VARCHAR NOT NULL, created_at TIMESTAMP DEFAULT now(), created_by VARCHAR)""")
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS keycloak_mapping_clients (
+                mapping_id VARCHAR NOT NULL, client_id VARCHAR NOT NULL, PRIMARY KEY (mapping_id, client_id))""")
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS keycloak_seen_names (
+                name VARCHAR NOT NULL, kind VARCHAR NOT NULL, last_seen TIMESTAMP DEFAULT now(),
+                PRIMARY KEY (name, kind))""")
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS keycloak_user_defaults (
+                user_id VARCHAR PRIMARY KEY, roles VARCHAR, updated_at TIMESTAMP DEFAULT now())""")
+
+    @classmethod
+    def reshape_keycloak_mappings(cls, conn) -> None:
+        """Migration 120: mappings kept one row per client (before 7.1.5 shipped) become one per group and
+        role, with its clients."""
+        cols = {r[0] for r in conn.execute(
+            "SELECT column_name FROM duckdb_columns() WHERE table_name = 'keycloak_role_mappings'").fetchall()}
+        if "client_id" in cols:
+            rows = conn.execute("SELECT kc_name, role_id, client_id, min(created_at), min(created_by) "
+                                "FROM keycloak_role_mappings GROUP BY ALL ORDER BY 1").fetchall()
+            conn.execute("DROP TABLE keycloak_role_mappings")
+            cls.ensure_keycloak_mapping_tables(conn)
+            ids = {}
+            for kc_name, role_id, client_id, at, by in rows:
+                key = (kc_name.lower(), role_id)
+                if key not in ids:
+                    ids[key] = conn.execute(
+                        "INSERT INTO keycloak_role_mappings (kc_name, role_id, created_at, created_by) "
+                        "VALUES (?, ?, ?, ?) RETURNING id", [kc_name, role_id, at, by]).fetchone()[0]
+                conn.execute("INSERT INTO keycloak_mapping_clients VALUES (?, ?) ON CONFLICT DO NOTHING",
+                             [ids[key], client_id])
+        cls.ensure_keycloak_mapping_tables(conn)
+
+    @staticmethod
+    def migrate_role_access(conn) -> None:
+        """Migration 118 (shared DB): role_permissions' per-page rows as role_access, by group."""
+        from app.services import permissions
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS role_access (
+                client_id VARCHAR NOT NULL, role_id VARCHAR NOT NULL, perm_group VARCHAR NOT NULL,
+                access VARCHAR NOT NULL DEFAULT 'none', PRIMARY KEY (client_id, role_id, perm_group))""")
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS role_access_defaults (
+                role_id VARCHAR NOT NULL, perm_group VARCHAR NOT NULL, access VARCHAR NOT NULL DEFAULT 'none',
+                PRIMARY KEY (role_id, perm_group))""")
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS role_access_upgrade (
+                client_id VARCHAR NOT NULL, role_id VARCHAR NOT NULL, perm_group VARCHAR NOT NULL,
+                pages_before VARCHAR, access_after VARCHAR, created_at TIMESTAMP DEFAULT now(),
+                PRIMARY KEY (client_id, role_id, perm_group))""")
+        # The roles' hover tips in Users said ENGINEER was read-only, which no client's grid said.
+        for name, about in (("ADMIN", "Full access on the client: its users, settings and every page."),
+                            ("ENGINEER", "Detection engineering. What it can do on a client is in that client's Role Templates."),
+                            ("ANALYST", "Analysis and rule tuning. What it can do on a client is in that client's Role Templates.")):
+            conn.execute("UPDATE roles SET description = ? WHERE name = ?", [about, name])
+        roles = {name: rid for name, rid in conn.execute("SELECT name, id FROM roles").fetchall()
+                 if name in permissions.EDITABLE_ROLES}
+        for name, rid in roles.items():
+            for group, access in permissions.DEFAULTS[name].items():
+                conn.execute("INSERT INTO role_access_defaults (role_id, perm_group, access) VALUES (?, ?, ?) "
+                             "ON CONFLICT DO NOTHING", [rid, group, access])
+        tables = {r[0] for r in conn.execute("SHOW TABLES").fetchall()}
+        old = "role_permissions" in tables
+        for (cid,) in conn.execute("SELECT id FROM clients").fetchall():
+            for name, rid in roles.items():
+                rows = conn.execute("SELECT resource, can_read, can_write FROM role_permissions "
+                                    "WHERE client_id = ? AND role_id = ?", [cid, rid]).fetchall() if old else []
+                had = permissions.from_pages(rows)
+                for group in permissions.GROUP_BY_KEY:
+                    access, differed, pages = had.get(group) or (permissions.DEFAULTS[name][group], False, "")
+                    conn.execute("INSERT INTO role_access (client_id, role_id, perm_group, access) VALUES (?, ?, ?, ?) "
+                                 "ON CONFLICT DO NOTHING", [cid, rid, group, access])
+                    if differed:
+                        conn.execute("INSERT INTO role_access_upgrade (client_id, role_id, perm_group, pages_before, access_after) "
+                                     "VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING", [cid, rid, group, pages, access])
+        if old and "role_permissions_legacy" not in tables:
+            conn.execute("ALTER TABLE role_permissions RENAME TO role_permissions_legacy")
 
     @staticmethod
     def seed_page_permissions(conn, resource: str, like: str, all_write: bool = False) -> None:
@@ -4425,10 +4573,12 @@ class DatabaseService:
         tables = {r[0] for r in tconn.execute("SHOW TABLES").fetchall()}
         if not {"step_detections", "detection_rules"} <= tables:
             return 0
-        matches = tconn.execute("""
+        from app.services.rule_facts import object_id_sql, ready
+        ready(tconn)
+        matches = tconn.execute(f"""
             SELECT sd.id, MIN(d.rule_id), MIN(d.siem_id), MIN(d.space)
             FROM step_detections sd
-            JOIN detection_rules d ON json_extract_string(d.raw_data, '$.id') = sd.rule_ref
+            JOIN detection_rules d ON {object_id_sql('d')} = sd.rule_ref
             WHERE sd.siem_id IS NULL AND COALESCE(sd.source, 'manual') = 'siem'
             GROUP BY sd.id HAVING COUNT(*) = 1
         """).fetchall()
@@ -5030,6 +5180,8 @@ class DatabaseService:
             conn.execute("UPDATE api_keys SET created_by_user_id = NULL WHERE created_by_user_id = ?", [user_id])
             conn.execute("DELETE FROM user_clients WHERE user_id = ?", [user_id])
             conn.execute("DELETE FROM user_roles WHERE user_id = ?", [user_id])
+            if conn.execute("SELECT 1 FROM duckdb_tables() WHERE table_name = 'keycloak_user_defaults'").fetchone():
+                conn.execute("DELETE FROM keycloak_user_defaults WHERE user_id = ?", [user_id])
             conn.execute("DELETE FROM users WHERE id = ?", [user_id])
 
     def get_user_roles(self, user_id: str, client_id: Optional[str] = None) -> List[str]:
@@ -5152,17 +5304,12 @@ class DatabaseService:
 
     def jit_provision_keycloak_user(self, keycloak_id: str, username: str,
                                      email: str = None, full_name: str = None,
-                                     kc_role: Optional[str] = None,
-                                     is_superadmin: Optional[bool] = None,
                                      login: bool = False) -> Dict:
         """Provision/refresh a Keycloak-backed user record.
 
-        - `kc_role` (one of ADMIN / ENGINEER / ANALYST) seeds the user's Primary Client role
-          only when the account is first provisioned.
-        - `is_superadmin` (membership of the Keycloak `superadmin` group) likewise seeds the
-          super-admin flag only when the account is first provisioned.
-        - After that, roles and the super-admin flag are owned by TIDE and an authentication
-          refresh never changes them: a grant or revoke made in TIDE stands.
+        - A new account is made with no client, no role and not a super admin: Keycloak's Role mapping
+          gives it its start (start_keycloak_user), and from then on an admin in TIDE; Platform Admin is
+          granted in TIDE only (#133). The row says ``_new`` then.
         - `login` marks an actual sign-in, the only time `last_login` is written. A refresh on
           an ordinary request writes nothing unless the user's email or name changed.
         """
@@ -5181,7 +5328,7 @@ class DatabaseService:
         by_name = self.get_user_by_username(username)
         if by_name:
             provider = (by_name.get("auth_provider") or "local").lower()
-            if provider in {"keycloak", "hybrid"}:
+            if provider in SSO_PROVIDERS:
                 self.update_user(
                     by_name["id"],
                     keycloak_id=keycloak_id,
@@ -5195,7 +5342,7 @@ class DatabaseService:
         by_email = self.get_user_by_email(email) if email else None
         if by_email:
             provider = (by_email.get("auth_provider") or "local").lower()
-            if provider in {"keycloak", "hybrid"}:
+            if provider in SSO_PROVIDERS:
                 self.update_user(
                     by_email["id"],
                     keycloak_id=keycloak_id,
@@ -5221,180 +5368,230 @@ class DatabaseService:
             username=final_username, email=email_for_new, full_name=full_name,
             keycloak_id=keycloak_id, auth_provider="keycloak",
         )
-        # Assign new user to default (Primary) client first, then map their role
-        # there. Role sync only ever touches the Primary Client — admins assign
-        # additional tenants in the management UI.
-        default_cid = self.get_default_client_id()
-        if default_cid:
-            self.assign_user_to_client(uid, default_cid, is_default=True)
-        if is_superadmin is not None:
-            self.set_user_superadmin(uid, is_superadmin)
         if login:
             self.update_user(uid, last_login=datetime.now())
-        # Default to ANALYST when no group mapping was supplied.
-        self._sync_kc_role_to_primary(uid, kc_role or "ANALYST")
-        return self.get_user_by_id(uid)
+        return {**self.get_user_by_id(uid), "_new": True}
 
-    def _sync_kc_role_to_primary(self, user_id: str, kc_role: Optional[str]) -> None:
-        """Replace the user's roles in the Primary (default) Client with `kc_role`.
+    # --- KEYCLOAK'S ROLE MAPPING (app.services.keycloak_roles) ---
 
-        Other tenant assignments are intentionally left alone so admins can grant
-        cross-tenant access in TIDE without having it wiped on the next SSO login.
-        """
-        if not kc_role:
-            return
-        kc_role = kc_role.upper().strip()
-        if kc_role not in {"ADMIN", "ENGINEER", "ANALYST"}:
-            return
-        primary_cid = self.get_default_client_id()
-        if not primary_cid:
-            return
-        # Make sure the user is still a member of the Primary Client.
-        with self.get_shared_connection() as conn:
-            already = conn.execute(
-                "SELECT 1 FROM user_clients WHERE user_id = ? AND client_id = ?",
-                [user_id, primary_cid],
-            ).fetchone()
-        if not already:
-            self.assign_user_to_client(user_id, primary_cid, is_default=False)
-        self.set_user_roles(user_id, [kc_role], client_id=primary_cid)
-
-    # --- ROLE PERMISSIONS ---
-
-    def get_permissions_for_role(self, role_id: str) -> List[Dict]:
-        """Get all permissions for a role."""
+    def list_keycloak_mappings(self) -> List[Dict]:
+        """Every mapping, by Keycloak name then role: {id, kc_name, role, clients: [{id, name}], created_at,
+        created_by}."""
         with self.get_shared_connection() as conn:
             rows = conn.execute(
-                "SELECT id, resource, can_read, can_write FROM role_permissions "
-                "WHERE role_id = ? ORDER BY resource", [role_id]
-            ).fetchall()
-            return [dict(zip(["id", "resource", "can_read", "can_write"], r)) for r in rows]
+                "SELECT m.id, m.kc_name, r.name, m.created_at, m.created_by FROM keycloak_role_mappings m "
+                "JOIN roles r ON r.id = m.role_id ORDER BY lower(m.kc_name), r.name").fetchall()
+            named = conn.execute(
+                "SELECT mc.mapping_id, c.id, c.name FROM keycloak_mapping_clients mc JOIN clients c ON c.id = mc.client_id "
+                "ORDER BY lower(c.name)").fetchall()
+        clients: Dict[str, List[Dict]] = {}
+        for mid, cid, name in named:
+            clients.setdefault(mid, []).append({"id": cid, "name": name})
+        return [{"id": mid, "kc_name": kc, "role": role, "created_at": at, "created_by": by, "clients": clients.get(mid, [])}
+                for mid, kc, role, at, by in rows]
 
-    def get_permissions_matrix(self, client_id: Optional[str] = None) -> List[Dict]:
-        """Get the role×resource permissions matrix.
-
-        With ``client_id`` set the matrix is scoped to that tenant only — this
-        is what the Client Detail page edits. With ``client_id=None`` the
-        legacy behaviour returns every row (used by the deprecated global view).
-        """
+    def add_keycloak_mapping(self, kc_name: str, client_ids: Iterable[str], role: str, by: str = "") -> str:
+        """Map a Keycloak group or realm role to a starting role (one of KEYCLOAK_ROLES), and the clients, if
+        any, it puts a new account on. Returns "added" (a new mapping), "clients" (new clients on the one
+        there was), "exists" (nothing new) or "invalid"."""
+        kc_name = (kc_name or "").strip().strip("/")
+        if not kc_name or role not in KEYCLOAK_ROLES:
+            return "invalid"
         with self.get_shared_connection() as conn:
-            if client_id is not None:
-                rows = conn.execute(
-                    "SELECT rp.id, r.name AS role_name, r.id AS role_id, "
-                    "rp.resource, rp.can_read, rp.can_write "
-                    "FROM role_permissions rp "
-                    "JOIN roles r ON r.id = rp.role_id "
-                    "WHERE rp.client_id = ? "
-                    "ORDER BY r.name, rp.resource",
-                    [client_id],
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT rp.id, r.name AS role_name, r.id AS role_id, "
-                    "rp.resource, rp.can_read, rp.can_write "
-                    "FROM role_permissions rp "
-                    "JOIN roles r ON r.id = rp.role_id "
-                    "ORDER BY r.name, rp.resource"
-                ).fetchall()
-            cols = ["id", "role_name", "role_id", "resource", "can_read", "can_write"]
-            return [dict(zip(cols, r)) for r in rows]
+            rid = conn.execute("SELECT id FROM roles WHERE name = ?", [role]).fetchone()
+            if not rid:
+                return "invalid"
+            known = {r[0] for r in conn.execute("SELECT id FROM clients").fetchall()}
+            row = conn.execute("SELECT id FROM keycloak_role_mappings WHERE lower(kc_name) = lower(?) AND role_id = ?",
+                               [kc_name, rid[0]]).fetchone()
+            new = row is None
+            mid = row[0] if row else conn.execute(
+                "INSERT INTO keycloak_role_mappings (kc_name, role_id, created_by) VALUES (?, ?, ?) RETURNING id",
+                [kc_name, rid[0], by]).fetchone()[0]
+            added = 0
+            for cid in dict.fromkeys(client_ids):
+                if cid in known and not conn.execute(
+                        "SELECT 1 FROM keycloak_mapping_clients WHERE mapping_id = ? AND client_id = ?", [mid, cid]).fetchone():
+                    conn.execute("INSERT INTO keycloak_mapping_clients VALUES (?, ?)", [mid, cid])
+                    added += 1
+        return "added" if new else "clients" if added else "exists"
 
-    def get_all_resources(self) -> List[str]:
-        """Get all distinct resource names from role_permissions."""
+    def delete_keycloak_mapping(self, mapping_id: str) -> Optional[Dict]:
+        """Delete one mapping, with its clients; returns what it was, or None when there is no such mapping."""
+        gone = next((m for m in self.list_keycloak_mappings() if m["id"] == mapping_id), None)
+        if gone:
+            with self.get_shared_connection() as conn:
+                conn.execute("DELETE FROM keycloak_mapping_clients WHERE mapping_id = ?", [mapping_id])
+                conn.execute("DELETE FROM keycloak_role_mappings WHERE id = ?", [mapping_id])
+        return gone
+
+    def note_keycloak_names(self, names: Dict[str, str]) -> None:
+        """Remember the groups and realm roles a sign-in carried ({name: "group" | "role"}), with when."""
+        if not names:
+            return
+        with self.get_shared_connection() as conn:
+            for name, kind in names.items():
+                if conn.execute("SELECT 1 FROM keycloak_seen_names WHERE name = ? AND kind = ?", [name, kind]).fetchone():
+                    conn.execute("UPDATE keycloak_seen_names SET last_seen = now() WHERE name = ? AND kind = ?", [name, kind])
+                else:
+                    conn.execute("INSERT INTO keycloak_seen_names (name, kind) VALUES (?, ?)", [name, kind])
+
+    def seen_keycloak_names(self, limit: int = 50) -> List[Dict]:
+        """The groups and realm roles sign-ins carried, the most recent first: {name, kind, last_seen}."""
+        with self.get_shared_connection() as conn:
+            rows = conn.execute("SELECT name, kind, last_seen FROM keycloak_seen_names ORDER BY last_seen DESC, name "
+                                "LIMIT ?", [limit]).fetchall()
+        return [dict(zip(["name", "kind", "last_seen"], r)) for r in rows]
+
+    def keycloak_start(self, names: Iterable[str]) -> Tuple[List[str], Dict[str, Set[str]]]:
+        """What the mappings matching ``names`` (a sign-in's groups and realm roles, compared without case)
+        give: (the starting roles, {client_id: roles} for the clients they name)."""
+        lower = {n.lower() for n in names}
         with self.get_shared_connection() as conn:
             rows = conn.execute(
-                "SELECT DISTINCT resource FROM role_permissions ORDER BY resource"
-            ).fetchall()
-            return [r[0] for r in rows]
+                "SELECT m.kc_name, r.name, mc.client_id FROM keycloak_role_mappings m JOIN roles r ON r.id = m.role_id "
+                "LEFT JOIN keycloak_mapping_clients mc ON mc.mapping_id = m.id "
+                "LEFT JOIN clients c ON c.id = mc.client_id").fetchall()
+        roles: Set[str] = set()
+        clients: Dict[str, Set[str]] = {}
+        for kc_name, role, cid in rows:
+            if kc_name.lower() in lower and role in KEYCLOAK_ROLES:
+                roles.add(role)
+                if cid:
+                    clients.setdefault(cid, set()).add(role)
+        return sorted(roles), clients
 
-    def set_permission(self, role_id: str, resource: str, can_read: bool, can_write: bool,
-                        client_id: Optional[str] = None):
-        """Upsert a role×resource permission, optionally scoped to a tenant.
-
-        ``client_id=None`` writes a legacy global row (still supported by the
-        old `/api/settings/permissions` endpoint); the per-client UI on the
-        Client Detail page always supplies a tenant id.
-        """
+    def start_keycloak_user(self, user_id: str, clients: Dict[str, Set[str]]) -> List[Tuple[str, List[str]]]:
+        """Put an account its first sign-in made on the clients its mappings name, with their roles; the
+        first is its default client. From then on its clients and roles are TIDE's. Returns what it got."""
+        done: List[Tuple[str, List[str]]] = []
         with self.get_shared_connection() as conn:
-            if client_id is None:
-                existing = conn.execute(
-                    "SELECT id FROM role_permissions "
-                    "WHERE role_id = ? AND resource = ? AND client_id IS NULL",
-                    [role_id, resource],
-                ).fetchone()
-            else:
-                existing = conn.execute(
-                    "SELECT id FROM role_permissions "
-                    "WHERE role_id = ? AND resource = ? AND client_id = ?",
-                    [role_id, resource, client_id],
-                ).fetchone()
-            if existing:
-                conn.execute(
-                    "UPDATE role_permissions SET can_read = ?, can_write = ? WHERE id = ?",
-                    [can_read, can_write, existing[0]],
-                )
-            else:
-                conn.execute(
-                    "INSERT INTO role_permissions (role_id, client_id, resource, can_read, can_write) "
-                    "VALUES (?, ?, ?, ?, ?)",
-                    [role_id, client_id, resource, can_read, can_write],
-                )
+            role_ids = dict(conn.execute("SELECT name, id FROM roles").fetchall())
+            has_default = bool(conn.execute(
+                "SELECT 1 FROM user_clients WHERE user_id = ? AND is_default", [user_id]).fetchone())
+            for cid in sorted(clients):
+                conn.execute("INSERT INTO user_clients (user_id, client_id, is_default) VALUES (?, ?, ?) "
+                             "ON CONFLICT DO NOTHING", [user_id, cid, not has_default])
+                has_default = True
+                for role in sorted(clients[cid]):
+                    conn.execute("INSERT INTO user_roles (user_id, client_id, role_id) VALUES (?, ?, ?) "
+                                 "ON CONFLICT DO NOTHING", [user_id, cid, role_ids[role]])
+                done.append((cid, sorted(clients[cid])))
+        return done
 
-    def check_permission(self, role_names: List[str], resource: str) -> Dict[str, bool]:
-        """Check permission for a set of roles on a resource.
-        Returns {'can_read': bool, 'can_write': bool} where True if ANY role grants it."""
-        if not role_names:
-            return {"can_read": False, "can_write": False}
+    def note_keycloak_defaults(self, user_id: str, roles: Iterable[str]) -> None:
+        """Remember the starting role a user's Keycloak groups give, as of their last sign-in."""
+        value = ",".join(sorted(roles))
         with self.get_shared_connection() as conn:
-            placeholders = ", ".join("?" for _ in role_names)
+            if conn.execute("SELECT 1 FROM keycloak_user_defaults WHERE user_id = ?", [user_id]).fetchone():
+                conn.execute("UPDATE keycloak_user_defaults SET roles = ?, updated_at = now() WHERE user_id = ? "
+                             "AND roles IS DISTINCT FROM ?", [value, user_id, value])
+            else:
+                conn.execute("INSERT INTO keycloak_user_defaults (user_id, roles) VALUES (?, ?)", [user_id, value])
+
+    def keycloak_defaults(self) -> Dict[str, List[str]]:
+        """{user_id: the starting roles their Keycloak groups gave at their last sign-in}."""
+        with self.get_shared_connection() as conn:
+            if not conn.execute("SELECT 1 FROM duckdb_tables() WHERE table_name = 'keycloak_user_defaults'").fetchone():
+                return {}
+            return {uid: [r for r in (roles or "").split(",") if r]
+                    for uid, roles in conn.execute("SELECT user_id, roles FROM keycloak_user_defaults").fetchall()}
+
+    # --- ROLE TEMPLATES (app.services.permissions) ---
+
+    def _role_ids(self, conn) -> Dict[str, str]:
+        return dict(conn.execute("SELECT name, id FROM roles").fetchall())
+
+    def get_role_access(self, client_id: str) -> Dict[Tuple[str, str], str]:
+        """A client's Role Templates: {(role name, group): access}. A group with no row is none."""
+        with self.get_shared_connection() as conn:
             rows = conn.execute(
-                f"SELECT rp.can_read, rp.can_write FROM role_permissions rp "
-                f"JOIN roles r ON r.id = rp.role_id "
-                f"WHERE r.name IN ({placeholders}) AND rp.resource = ?",
-                role_names + [resource],
-            ).fetchall()
-            can_read = any(r[0] for r in rows)
-            can_write = any(r[1] for r in rows)
-            return {"can_read": can_read, "can_write": can_write}
+                "SELECT r.name, ra.perm_group, ra.access FROM role_access ra JOIN roles r ON r.id = ra.role_id "
+                "WHERE ra.client_id = ?", [client_id]).fetchall()
+        return {(name, group): access for name, group, access in rows}
 
-    def get_user_permissions(self, user_id: str,
-                              client_id: Optional[str] = None) -> Dict[str, Dict[str, bool]]:
-        """Get all permissions for a user based on their roles.
+    def get_role_defaults(self) -> Dict[Tuple[str, str], str]:
+        """The install-wide defaults new clients start with: {(role name, group): access}."""
+        with self.get_shared_connection() as conn:
+            rows = conn.execute(
+                "SELECT r.name, d.perm_group, d.access FROM role_access_defaults d "
+                "JOIN roles r ON r.id = d.role_id").fetchall()
+        return {(name, group): access for name, group, access in rows}
 
-        When ``client_id`` is provided the resolution is scoped to the roles the
-        user holds in that tenant only — this is what powers the sidebar /
-        page-gating data flow once the user activates a tenant. When omitted the
-        legacy global behaviour (merge across every tenant) is preserved so
-        callers loading a fresh login session keep working.
+    def _editable_role(self, conn, role_id: str) -> Optional[str]:
+        """The role's name when Role Templates set it (ENGINEER, ANALYST, SIM_ADMIN), else None."""
+        from app.services.permissions import EDITABLE_ROLES
+        row = conn.execute("SELECT name FROM roles WHERE id = ?", [role_id]).fetchone()
+        return row[0] if row and row[0] in EDITABLE_ROLES else None
 
-        Returns {resource: {can_read, can_write}}."""
+    def set_role_access(self, client_id: str, role_id: str, group: str, access: str) -> Optional[str]:
+        """Set one role's access to one group on a client. Returns the role's name, or None when it
+        can't be set there (ADMIN and SUPPORT are TIDE's, or no such group or access). Clears what
+        Diagnostics listed about that group from the upgrade to permission groups."""
+        from app.services import permissions
+        if not permissions.clean(group, access):
+            return None
+        with self.get_shared_connection() as conn:
+            role = self._editable_role(conn, role_id)
+            if not role:
+                return None
+            key = [client_id, role_id, group]
+            if conn.execute("SELECT 1 FROM role_access WHERE client_id = ? AND role_id = ? AND perm_group = ?", key).fetchone():
+                conn.execute("UPDATE role_access SET access = ? WHERE client_id = ? AND role_id = ? AND perm_group = ?",
+                             [access, *key])
+            else:
+                conn.execute("INSERT INTO role_access (client_id, role_id, perm_group, access) VALUES (?, ?, ?, ?)",
+                             [*key, access])
+            conn.execute("DELETE FROM role_access_upgrade WHERE client_id = ? AND role_id = ? AND perm_group = ?", key)
+        return role
+
+    def set_role_default(self, role_id: str, group: str, access: str) -> Optional[str]:
+        """Set one role's default access to one group, for clients made from now on. Returns the role's
+        name, or None when it can't be set (as set_role_access)."""
+        from app.services import permissions
+        if not permissions.clean(group, access):
+            return None
+        with self.get_shared_connection() as conn:
+            role = self._editable_role(conn, role_id)
+            if not role:
+                return None
+            if conn.execute("SELECT 1 FROM role_access_defaults WHERE role_id = ? AND perm_group = ?", [role_id, group]).fetchone():
+                conn.execute("UPDATE role_access_defaults SET access = ? WHERE role_id = ? AND perm_group = ?",
+                             [access, role_id, group])
+            else:
+                conn.execute("INSERT INTO role_access_defaults (role_id, perm_group, access) VALUES (?, ?, ?)",
+                             [role_id, group, access])
+        return role
+
+    @staticmethod
+    def seed_role_access(conn, client_id: str) -> None:
+        """A client's Role Templates as the defaults (a new client, or Reset to defaults). Replaces any it had."""
+        conn.execute("DELETE FROM role_access WHERE client_id = ?", [client_id])
+        conn.execute("INSERT INTO role_access (client_id, role_id, perm_group, access) "
+                     "SELECT ?, role_id, perm_group, access FROM role_access_defaults", [client_id])
+        conn.execute("DELETE FROM role_access_upgrade WHERE client_id = ?", [client_id])
+
+    def reset_role_access(self, client_id: str) -> None:
+        with self.get_shared_connection() as conn:
+            self.seed_role_access(conn, client_id)
+
+    def get_user_permissions(self, user_id: str, client_id: str) -> Dict[str, Dict[str, bool]]:
+        """What the user's roles on this client allow, group by group: {group: {can_read, can_write}},
+        the most any of their roles has. ADMIN's full access isn't here (User.can_read and can_write
+        give it); SUPPORT has no group."""
+        from app.services import permissions
         roles = self.get_user_roles(user_id, client_id=client_id)
-        if not roles:
+        if not roles or not client_id:
             return {}
         with self.get_shared_connection() as conn:
-            placeholders = ", ".join("?" for _ in roles)
-            if client_id is not None:
-                # Per-tenant lookup: only rows scoped to this tenant matter.
-                rows = conn.execute(
-                    f"SELECT rp.resource, rp.can_read, rp.can_write FROM role_permissions rp "
-                    f"JOIN roles r ON r.id = rp.role_id "
-                    f"WHERE r.name IN ({placeholders}) AND rp.client_id = ?",
-                    roles + [client_id],
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    f"SELECT rp.resource, rp.can_read, rp.can_write FROM role_permissions rp "
-                    f"JOIN roles r ON r.id = rp.role_id "
-                    f"WHERE r.name IN ({placeholders})",
-                    roles,
-                ).fetchall()
-            perms = {}
-            for resource, can_read, can_write in rows:
-                if resource not in perms:
-                    perms[resource] = {"can_read": False, "can_write": False}
-                perms[resource]["can_read"] = perms[resource]["can_read"] or can_read
-                perms[resource]["can_write"] = perms[resource]["can_write"] or can_write
-            return perms
+            rows = conn.execute(
+                "SELECT ra.perm_group, ra.access FROM role_access ra JOIN roles r ON r.id = ra.role_id "
+                f"WHERE ra.client_id = ? AND r.name IN ({', '.join('?' for _ in roles)})",
+                [client_id, *roles]).fetchall()
+        held: Dict[str, List[str]] = {}
+        for group, access in rows:
+            held.setdefault(group, []).append(access)
+        return {group: permissions.flags(permissions.strongest(accesses)) for group, accesses in held.items()}
 
     # --- VALIDATION DATA ---
     # One row per rule id in the tenant's ``checkedRule`` table; ``rule_name`` is kept for
@@ -5432,16 +5629,25 @@ class DatabaseService:
         key = get_tenant_db_path()
         if key in self._rule_keys_ready:
             return
+        from app.services import rule_facts
         try:
             conn.execute("ALTER TABLE detection_rules ADD COLUMN IF NOT EXISTS kibana_rule_id VARCHAR")
             conn.execute("ALTER TABLE detection_rules ADD COLUMN IF NOT EXISTS rule_language VARCHAR")
             conn.execute("ALTER TABLE detection_rules ADD COLUMN IF NOT EXISTS rule_type VARCHAR")
             conn.execute("ALTER TABLE detection_rules ADD COLUMN IF NOT EXISTS rule_updated_at TIMESTAMP")
+            rule_facts.ensure_columns(conn)
             conn.execute(RULE_KEY_BACKFILL_SQL)
             conn.execute(RULE_TYPE_BACKFILL_SQL)
             conn.execute(RULE_UPDATED_BACKFILL_SQL)
         except duckdb.CatalogException:
             return   # no detection_rules here yet: the first sync creates it with the columns
+        # The facts of rules stored before them (or by an older TIDE): start-up has usually done this.
+        try:
+            filled = rule_facts.fill(conn)
+            if filled:
+                logger.info("Rule facts worked out for %d stored rule(s)", filled)
+        except Exception:  # noqa: BLE001 - tried again at the next start-up; readers have the JSON meanwhile
+            logger.warning("Could not work out the facts of stored rules", exc_info=True)
         self._rule_keys_ready.add(key)
 
     def _ensure_checked_rule(self, conn) -> None:
@@ -5773,7 +5979,10 @@ class DatabaseService:
                 query += f" ORDER BY {', '.join(order_parts)}"
             
             if slim:   # after the count, which is derived from "SELECT *"
-                query = query.replace("SELECT * FROM detection_rules", "SELECT * EXCLUDE (raw_data) FROM detection_rules", 1)
+                from app.services import rule_facts
+                query = query.replace("SELECT * FROM detection_rules",
+                                      f"SELECT * EXCLUDE (raw_data, {', '.join(rule_facts.KEPT_NAMES)}) "
+                                      "FROM detection_rules", 1)
             if not fetch_all:
                 # Pagination (DB-side); otherwise fetch ALL matching rows for Python-side sort/filter
                 offset = (filters.page - 1) * filters.page_size
@@ -5804,9 +6013,8 @@ class DatabaseService:
                 )
                 rules.append(rule)
             except Exception as e:
-                rule_id = row.get('rule_id', '?')
                 space = row.get('space', '?')
-                logger.warning(f"Skipping rule {rule_id} (space={space}): {e}")
+                logger.warning(f"Skipping rule {rule_label(row.get('name'), row.get('rule_id'))} (space={space}): {e}")
 
         # Post-filter by state and/or validated-date range (see fetch_all above).
         if needs_post_filter:
@@ -5956,8 +6164,11 @@ class DatabaseService:
                 "WHERE rule_id = ? AND siem_id = ? AND space = ? RETURNING rule_id",
                 [name, severity, enabled, mitre_ids, raw_json, kibana_rule_id, rule_language, rule_type,
                  rule_updated_at, rule_id, siem_id, space],
-            ).fetchone()
-        return row is not None
+            ).fetchall()
+            if row:
+                from app.services import rule_facts
+                rule_facts.refresh(conn, [(rule_id, siem_id, space)])
+        return bool(row)
 
     @staticmethod
     def record_rule_removals(conn, where: str, params: list, message: str, client_id: str = None,
@@ -5993,7 +6204,7 @@ class DatabaseService:
                 )
             deleted = conn.execute(
                 "DELETE FROM detection_rules "
-                "WHERE rule_id = ? AND siem_id = ? AND space = ? RETURNING rule_id",
+                "WHERE rule_id = ? AND siem_id = ? AND space = ? RETURNING name",
                 [rule_id, siem_id, space],
             ).fetchone()
             from app.services import rule_issues, rule_origins
@@ -6003,7 +6214,8 @@ class DatabaseService:
             try:
                 rule_issues.refresh(self, conn, rule_keys={(rule_id, siem_id, space)})
             except Exception:  # noqa: BLE001 - the delete stands; the next sync resolves them
-                logger.exception("Rule Monitoring not updated for deleted rule %s in %s/%s", rule_id, siem_id, space)
+                logger.exception("Rule Monitoring not updated for deleted rule %s in %s/%s",
+                                 rule_label(deleted[0] if deleted else "", rule_id), siem_label(siem_id), space)
         return deleted is not None
 
     def replace_rule_id(
@@ -6150,6 +6362,8 @@ class DatabaseService:
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
+            from app.services import rule_facts
+            rule_facts.refresh(conn, [(new_rule_id, siem_id, space)])
 
     def note_rule_recreated(self, client_id: str, rule_id: str, siem_id: str, space: str,
                             old_object_id: Optional[str], new_object_id: str, actor_name: Optional[str] = None,
@@ -6162,7 +6376,7 @@ class DatabaseService:
         by that id before destinations were (Migration 77). The rule's history says what happened."""
         from app.services.tenant_manager import tenant_context_for
         with tenant_context_for(client_id), self.get_connection() as conn:
-            row = conn.execute("SELECT raw_data FROM detection_rules WHERE rule_id = ? AND siem_id = ? AND space = ?",
+            row = conn.execute("SELECT raw_data, name FROM detection_rules WHERE rule_id = ? AND siem_id = ? AND space = ?",
                                [rule_id, siem_id, space]).fetchone()
             if row and row[0]:
                 try:
@@ -6170,8 +6384,10 @@ class DatabaseService:
                     raw["id"] = new_object_id
                     conn.execute("UPDATE detection_rules SET raw_data = ? WHERE rule_id = ? AND siem_id = ? AND space = ?",
                                  [json.dumps(raw), rule_id, siem_id, space])
+                    from app.services import rule_facts
+                    rule_facts.refresh(conn, [(rule_id, siem_id, space)])
                 except (TypeError, ValueError):
-                    logger.warning("Rule %s: stored JSON unreadable; the next sync refreshes it", rule_id)
+                    logger.warning("Rule %s: stored JSON unreadable; the next sync refreshes it", rule_label(row[1], rule_id))
             if old_object_id:
                 self._ensure_search_time_table(conn)
                 conn.execute("UPDATE rule_search_time_samples SET rule_id = ? WHERE rule_id = ? AND siem_id = ? AND space = ?",
@@ -7082,6 +7298,12 @@ class DatabaseService:
             except (TypeError, ValueError):
                 if not isinstance(raw_data, dict):
                     raw_data = {}
+        # What changes though the rule doesn't (its score detail, field check lines, search time and last
+        # run) lives in columns (rule_facts.KEPT); a rule read whole carries them in its raw_data, where
+        # everything that reads them looks.
+        if isinstance(raw_data, dict):
+            from app.services import rule_facts
+            raw_data = rule_facts.whole(raw_data, row)
 
         # Parse mitre_ids
         mitre_ids = row.get('mitre_ids', [])
@@ -7807,7 +8029,7 @@ class DatabaseService:
                     [client_id],
                 ).fetchone()
         except Exception:
-            logger.warning("Could not read scoring weights for client %s; using defaults", client_id, exc_info=True)
+            logger.warning("Could not read scoring weights for client %s; using defaults", client_label(client_id), exc_info=True)
         try:
             stored = json.loads(row[0]) if row and row[0] else {}
         except ValueError:
@@ -7840,17 +8062,17 @@ class DatabaseService:
         updates: List[Dict[str, Any]] = []
         skipped = 0
         with self.get_connection() as conn:
-            rows = conn.execute("SELECT rule_id, siem_id, space, raw_data FROM detection_rules").fetchall()
-            for rule_id, siem_id, space, raw in rows:
-                payload = json.loads(raw) if isinstance(raw, str) else (raw or {})
-                result = rescore_detail((payload or {}).get("score_detail"), weights)
+            self._ensure_rule_key_columns(conn)
+            # Each rule's score detail from its own column (rule_facts), not its JSON.
+            rows = conn.execute(f"SELECT rule_id, siem_id, space, {SCORE_DETAIL_SQL} FROM detection_rules").fetchall()
+            for rule_id, siem_id, space, kept in rows:
+                result = rescore_detail(_loads_dict(kept), weights)
                 if result is None:
                     skipped += 1
                     continue
                 detail, columns = result
-                payload["score_detail"] = detail
                 updates.append({"rule_id": rule_id, "siem_id": siem_id, "space": space, **columns,
-                                "scoring_version": SCORING_VERSION, "raw_data": json.dumps(payload, default=str)})
+                                "scoring_version": SCORING_VERSION, "score_detail": json.dumps(detail, default=str)})
             if updates:
                 frame = pd.DataFrame(updates)
                 conn.register("rescore_src", frame)
@@ -7862,7 +8084,7 @@ class DatabaseService:
                         "score_language = s.score_language, score_note = s.score_note, "
                         "score_override = s.score_override, score_tactics = s.score_tactics, "
                         "score_techniques = s.score_techniques, score_author = s.score_author, "
-                        "score_highlights = s.score_highlights, raw_data = CAST(s.raw_data AS JSON) "
+                        "score_highlights = s.score_highlights, score_detail = s.score_detail "
                         "FROM rescore_src s WHERE detection_rules.rule_id = s.rule_id "
                         "AND detection_rules.siem_id = s.siem_id AND detection_rules.space = s.space"
                     )
@@ -7942,33 +8164,33 @@ class DatabaseService:
         from app.scoring import SCORING_VERSION, apply_search_time
         weights = self.get_client_scoring(client_id)["weights"]
         with self.get_connection() as conn:
-            row = conn.execute(
-                "SELECT raw_data FROM detection_rules WHERE rule_id = ? AND siem_id = ? AND space = ?",
+            self._ensure_rule_key_columns(conn)
+            rows = conn.execute(
+                f"SELECT {SCORE_DETAIL_SQL} FROM detection_rules WHERE rule_id = ? AND siem_id = ? AND space = ?",
                 [rule_id, siem_id, space],
-            ).fetchone()
-            if not row:
+            ).fetchall()
+            if not rows:
                 return None
-            payload = json.loads(row[0]) if isinstance(row[0], str) else (row[0] or {})
-            result = apply_search_time((payload or {}).get("score_detail"), samples_ms, weights)
+            result = apply_search_time(_loads_dict(rows[0][0]), samples_ms, weights)
             if result is None:
                 return None
             detail, columns = result
-            payload["score_detail"] = detail
+            text = json.dumps(detail, default=str)
             conn.execute(
                 "UPDATE detection_rules SET score = ?, quality_score = ?, meta_score = ?, score_mapping = ?, "
                 "score_field_type = ?, score_search_time = ?, score_language = ?, score_note = ?, score_override = ?, "
                 "score_tactics = ?, score_techniques = ?, score_author = ?, score_highlights = ?, "
-                "raw_data = CAST(? AS JSON) WHERE rule_id = ? AND siem_id = ? AND space = ?",
+                "score_detail = ? WHERE rule_id = ? AND siem_id = ? AND space = ?",
                 [columns["score"], columns["quality_score"], columns["meta_score"], columns["score_mapping"],
                  columns["score_field_type"], columns["score_search_time"], columns["score_language"],
                  columns["score_note"], columns["score_override"], columns["score_tactics"],
                  columns["score_techniques"], columns["score_author"], columns["score_highlights"],
-                 json.dumps(payload, default=str), rule_id, siem_id, space],
+                 text, rule_id, siem_id, space],
             )
             self.record_rule_score_snapshots_bulk(
                 client_id,
                 [{"rule_id": rule_id, "siem_id": siem_id, "space": space, **columns,
-                  "scoring_version": SCORING_VERSION, "raw_data": json.dumps(payload, default=str)}],
+                  "scoring_version": SCORING_VERSION, "score_detail": text}],
                 conn,
             )
         return int(columns["score"])
@@ -8017,8 +8239,10 @@ class DatabaseService:
         duplicates (the same event under both keys) is dropped, keeping the earliest.
         Idempotent: once done it matches nothing.
         """
+        from app.services.rule_facts import object_id_sql, ready
+        ready(conn)
         match = ("h.siem_id = r.siem_id AND h.space = r.space "
-                 "AND h.rule_id = json_extract_string(r.raw_data, '$.id') AND h.rule_id <> r.rule_id")
+                 f"AND h.rule_id = {object_id_sql('r')} AND h.rule_id <> r.rule_id")
         if not conn.execute(f"SELECT count(*) FROM rule_lifecycle_history h, detection_rules r "
                             f"WHERE {match}").fetchone()[0]:
             return 0
@@ -8208,7 +8432,7 @@ class DatabaseService:
                 ).fetchone()
             return bool(row)
         except Exception as exc:
-            logger.warning(f"_client_has_opencti({client_id}) failed: {exc}")
+            logger.warning(f"_client_has_opencti({client_label(client_id)}) failed: {exc}")
             return False
 
     # ─── MITRE-source detection (used by threat-actor isolation) ─────
@@ -8680,7 +8904,7 @@ class DatabaseService:
             except Exception as exc:
                 logger.warning(
                     f"get_threat_actors: tenant DB read failed for "
-                    f"client_id={client_id}: {exc}"
+                    f"client {client_label(client_id)}: {exc}"
                 )
 
         return actors
@@ -10920,12 +11144,21 @@ class DatabaseService:
             return count
     
     def save_audit_results(self, audit_list: List[Dict[str, Any]], client_id: Optional[str] = None,
-                           checkpoint: bool = True) -> int:
+                           checkpoint: bool = True, changed: Optional[List[Tuple[str, str, str]]] = None) -> int:
         """
         Save detection rules from Elastic sync to database.
-        This replaces rules for each synced space to ensure live/accurate data.
+
+        A rule is written in full only when it is new or changed: its JSON as it would be stored
+        (``rule_facts.content_hash``), its facts version, its MITRE techniques or what a list shows of
+        it (name, severity, author, enabled) differ from the row TIDE holds. A rule that is as it was
+        keeps its JSON and facts, and gets only the values that change without it: its score, field
+        check lines, search time, last run and when it was last synced. So a sync where nothing
+        changed writes a few small columns, not every rule's JSON.
+
         ``checkpoint=False`` skips the full-file checkpoint (seconds on a large database) for
-        small writes such as a single-rule sync.
+        small writes such as a single-rule sync. ``changed``: a list this fills with the keys
+        ``(rule_id, siem_id, space)`` of the rules written in full, for the steps after the save
+        that only have work to do on those.
         """
         if not audit_list:
             return 0
@@ -11005,9 +11238,16 @@ class DatabaseService:
             .itertuples(index=False, name=None)
         )
         synced_scopes = list(synced_scopes)
-        logger.info(f"Syncing rules for (siem_id, space) scopes: {synced_scopes}")
+        logger.info(f"Syncing rules for (SIEM, space) scopes: "
+                    f"{', '.join(f'{siem_label(s)}/{sp}' for s, sp in synced_scopes) or 'none'}")
         
-        # Build raw_data to include both the original rule AND the field mapping results
+        # The rule's JSON as stored: Kibana's rule and its query. Its facts (rule_facts) are worked out from
+        # it here, once. What changes though the rule doesn't (the field mapping results, the search time,
+        # the score detail, Kibana's run status: rule_facts.KEPT) goes to columns, not into the JSON, and a
+        # rule read whole gets them back (rule_facts.whole), so the UI still finds them in raw_data.
+        from app.services import rule_facts
+        fact_rows: List[Dict[str, Any]] = []
+
         def build_raw_data(row):
             raw = row.get('raw_data', {})
             if isinstance(raw, str):
@@ -11015,17 +11255,21 @@ class DatabaseService:
                     raw = json.loads(raw)
                 except:
                     raw = {}
-            # Merge in the field mapping results so UI can display them
+            if not isinstance(raw, dict):
+                raw = {}
             raw['results'] = row.get('results', [])
             raw['query'] = row.get('query', '')
             raw['search_time'] = row.get('search_time', 0)
             detail = row.get('score_detail')
-            if isinstance(detail, dict):
-                raw['score_detail'] = detail
-            return json.dumps(raw, default=str)
-        
+            held = rule_facts.stored(raw)
+            fact_rows.append({**rule_facts.facts(held), "rule_facts_version": rule_facts.FACTS_VERSION,
+                              **rule_facts.kept({**raw, 'score_detail': detail} if isinstance(detail, dict) else raw)})
+            return json.dumps(held, default=str)
+
         _keys = [rule_json_keys(r) for r in (df['raw_data'] if 'raw_data' in df.columns else [None] * len(df))]
-        df['raw_data'] = df.apply(build_raw_data, axis=1)
+        df['raw_data'] = [build_raw_data(row) for row in df.to_dict('records')]   # one call per row, in order
+        _facts = rule_facts.frame(fact_rows)
+        _facts.index = df.index
 
         target_cols = [
             'rule_id', 'siem_id', 'name', 'severity', 'author', 'enabled', 'space',
@@ -11046,6 +11290,8 @@ class DatabaseService:
         df_final['rule_language'] = [lang for _, lang, _, _ in _keys]
         df_final['rule_type'] = [kind for _, _, kind, _ in _keys]
         df_final['rule_updated_at'] = pd.Series([at for _, _, _, at in _keys], index=df_final.index, dtype="datetime64[us]")
+        for _name in rule_facts.NAMES:
+            df_final[_name] = _facts[_name]
         # Not a detection_rules column: carried along so the score snapshot records the scoring model.
         df_final['scoring_version'] = df['scoring_version'] if 'scoring_version' in df.columns else None
 
@@ -11118,11 +11364,6 @@ class DatabaseService:
                 except Exception:
                     return {}
             return {}
-
-        def _portable_id(raw_val: Any, fallback_rule_id: Any) -> str:
-            """The id Elastic itself enforces as unique per space (see validation_key) — as
-            opposed to ``rule_id`` the DB column, which is Kibana's saved-object id."""
-            return str(_parse_raw(raw_val).get('rule_id') or fallback_rule_id)
 
         def _build_sync_field_diffs(old_row: Dict[str, Any], new_row: Dict[str, Any]) -> List[Dict[str, str]]:
             diffs: List[Dict[str, str]] = []
@@ -11271,23 +11512,35 @@ class DatabaseService:
 
         _mark("prep")
         with self.get_connection() as conn:
+            # Before the transaction: its columns and the facts of rules stored before them are a write of
+            # their own, and one that fails (it tries again at the next start) must not take the save with it.
+            self._ensure_rule_key_columns(conn)
             try:
                 conn.execute("BEGIN TRANSACTION")
 
                 existing_by_key: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
-                if client_id and synced_scopes:
-                    scope_where = " OR ".join(["(siem_id = ? AND space = ?)"] * len(synced_scopes))
-                    scope_params: List[Any] = []
-                    for siem_id_v, space_v in synced_scopes:
-                        scope_params.extend([siem_id_v, space_v])
-                    existing_rows = conn.execute(
-                        f"SELECT {', '.join(target_cols)} FROM detection_rules WHERE {scope_where}",
-                        scope_params,
-                    ).fetchall()
-                    for row in existing_rows:
-                        item = dict(zip(target_cols, row))
-                        existing_by_key[(item.get("rule_id"), item.get("siem_id"), item.get("space"))] = item
+                # The stored rows of the incoming rules, by their rule id or by the portable rule id they
+                # share: only the few values that say whether a rule changed, never its JSON. A one-rule
+                # save reads one or two rows, not every rule in its destination.
+                scope_where = " OR ".join(["(siem_id = ? AND space = ?)"] * len(synced_scopes))
+                scope_params: List[Any] = []
+                for siem_id_v, space_v in synced_scopes:
+                    scope_params.extend([siem_id_v, space_v])
+                incoming_ids = sorted({str(r) for r in df_final['rule_id'] if r is not None})
+                listed = ('name', 'severity', 'author', 'enabled')      # what a list of rules shows of each
+                held: Dict[Tuple[str, str, str], Dict[str, Any]] = {
+                    (r[0], r[1], r[2]): {"portable": r[3], "hash": r[4], "version": r[5], "mitre": r[6],
+                                         **dict(zip(listed, r[7:]))}
+                    for r in conn.execute(
+                        f"SELECT rule_id, siem_id, space, COALESCE(NULLIF(kibana_rule_id, ''), rule_id), "
+                        f"rule_content_hash, rule_facts_version, mitre_ids, {', '.join(listed)} "
+                        f"FROM detection_rules WHERE ({scope_where}) "
+                        f"AND (list_contains(?::VARCHAR[], rule_id) "
+                        f"OR list_contains(?::VARCHAR[], COALESCE(NULLIF(kibana_rule_id, ''), rule_id)))",
+                        scope_params + [incoming_ids, incoming_ids],
+                    ).fetchall()}
 
+                if client_id:
                     # Prevent duplicate rows accumulating (see "DUPLICATE RULE ROWS" above): if an
                     # existing row in this write's scope shares an incoming row's PORTABLE rule id
                     # (the field Elastic itself enforces uniqueness on) under a DIFFERENT stored
@@ -11295,11 +11548,11 @@ class DatabaseService:
                     # current saved-object id for that rule, so the one we already had cannot still
                     # be it. Fold it in now rather than leave a second row behind.
                     incoming_portable: Dict[Tuple[str, str, str], str] = {}
-                    for r in df_final.to_dict(orient='records'):
-                        portable = _portable_id(r.get('raw_data'), r.get('rule_id'))
-                        incoming_portable[(portable, r.get('siem_id'), r.get('space') or 'default')] = r.get('rule_id')
-                    for (old_rule_id, old_siem_id, old_space), old_row in list(existing_by_key.items()):
-                        portable = _portable_id(old_row.get('raw_data'), old_rule_id)
+                    for r_id, r_siem, r_space, r_portable in zip(df_final['rule_id'], df_final['siem_id'],
+                                                               df_final['space'], df_final['kibana_rule_id']):
+                        incoming_portable[(str(r_portable or r_id), r_siem, r_space or 'default')] = r_id
+                    for (old_rule_id, old_siem_id, old_space), old_row in list(held.items()):
+                        portable = str(old_row["portable"] or old_rule_id)
                         fresh_rule_id = incoming_portable.get((portable, old_siem_id, old_space))
                         if not fresh_rule_id or fresh_rule_id == old_rule_id:
                             continue
@@ -11314,51 +11567,96 @@ class DatabaseService:
                             [old_rule_id, old_siem_id, old_space],
                         )
                         logger.info(
-                            "save_audit_results: folded stale duplicate rule_id=%s into %s "
+                            "save_audit_results: folded stale duplicate of rule %s, rule_id=%s, into %s "
                             "(siem_id=%s space=%s, shared rule_id %s) — the old saved-object id no "
                             "longer exists in Kibana as of this sync.",
-                            old_rule_id, fresh_rule_id, old_siem_id, old_space, portable,
+                            rule_label(old_row.get("name"), portable), old_rule_id, fresh_rule_id, siem_label(old_siem_id),
+                            old_space, portable,
                         )
-                        del existing_by_key[(old_rule_id, old_siem_id, old_space)]
+                        del held[(old_rule_id, old_siem_id, old_space)]
 
-                # Replace the fetched rows: delete them and insert the fresh ones. An
+                # Which rules to write in full: new ones, and those whose JSON as it would be stored, facts
+                # version, MITRE techniques or listed values differ from the row TIDE holds (the listed values
+                # come from the JSON, so they differ only with it; held to it all the same, so the history
+                # never misses a change). The rest are as they were.
+                def _techniques(value: Any) -> List[str]:
+                    return sorted(str(v) for v in (value if isinstance(value, (list, tuple)) else []) if v)
+
+                rewrite: List[bool] = []
+                for r_id, r_siem, r_space, r_hash, r_mitre, *r_listed in zip(
+                        df_final['rule_id'], df_final['siem_id'], df_final['space'], df_final['rule_content_hash'],
+                        df_final['mitre_ids'], *(df_final[c] for c in listed)):
+                    old = held.get((r_id, r_siem, r_space))
+                    rewrite.append(old is None or old["version"] != rule_facts.FACTS_VERSION or old["hash"] != r_hash
+                                   or _techniques(old["mitre"]) != _techniques(r_mitre)
+                                   or any(_norm_compare(old[c]) != _norm_compare(v) for c, v in zip(listed, r_listed)))
+                df_final['sync_rewrite'] = rewrite
+                rewritten = [(r_id, r_siem, r_space) for r_id, r_siem, r_space, again
+                             in zip(df_final['rule_id'], df_final['siem_id'], df_final['space'], rewrite) if again]
+                if changed is not None:
+                    changed.extend(rewritten)
+
+                # The stored rows of the changed rules, as they were, for the history of what changed in each.
+                before = [k for k in rewritten if k in held] if client_id else []
+                if before:
+                    for row in conn.execute(
+                            f"SELECT {', '.join('d.' + c for c in target_cols)} FROM detection_rules d JOIN "
+                            "(SELECT unnest(?::VARCHAR[]) AS r, unnest(?::VARCHAR[]) AS s, unnest(?::VARCHAR[]) AS sp) k "
+                            "ON d.rule_id = k.r AND d.siem_id = k.s AND d.space = k.sp",
+                            [[k[0] for k in before], [k[1] for k in before], [k[2] for k in before]]).fetchall():
+                        item = dict(zip(target_cols, row))
+                        existing_by_key[(item.get("rule_id"), item.get("siem_id"), item.get("space"))] = item
+
+                # Replace the changed rows: delete them and insert the fresh ones. An
                 # ON CONFLICT DO UPDATE rewriting every rule's JSON in place took ~20 s for 2,500
                 # rules on a compact file, this ~0.3 s. A rule already stored keeps its client_id
                 # and source_rule_id (the sync never sets them) and is no longer deprecated.
-                self._ensure_rule_key_columns(conn)
                 conn.register('rules_source', df_final)
-                col_list = ', '.join(target_cols + ['kibana_rule_id', 'rule_language', 'rule_type', 'rule_updated_at'])
-                conn.execute("""
-                    CREATE OR REPLACE TEMP TABLE sync_rules AS
-                    SELECT s.* REPLACE (
-                               CASE WHEN d.rule_id IS NULL THEN s.source_rule_id ELSE d.source_rule_id END AS source_rule_id,
-                               CASE WHEN d.rule_id IS NULL THEN s.deprecated ELSE false END AS deprecated),
-                           d.client_id
-                    FROM rules_source s
-                    LEFT JOIN detection_rules d
-                      ON d.rule_id = s.rule_id AND d.siem_id = s.siem_id AND d.space = s.space
-                """)
-                conn.execute("""
-                    DELETE FROM detection_rules d USING sync_rules s
-                    WHERE d.rule_id = s.rule_id AND d.siem_id = s.siem_id AND d.space = s.space
-                """)
-                conn.execute(f"INSERT INTO detection_rules ({col_list}, client_id) "
-                             f"SELECT {col_list}, client_id FROM sync_rules")
-                conn.execute("DROP TABLE sync_rules")
+                col_list = ', '.join(target_cols + ['kibana_rule_id', 'rule_language', 'rule_type', 'rule_updated_at']
+                                     + list(rule_facts.NAMES))
+                same_rule = "d.rule_id = s.rule_id AND d.siem_id = s.siem_id AND d.space = s.space"
+                if rewritten:
+                    conn.execute(f"""
+                        CREATE OR REPLACE TEMP TABLE sync_rules AS
+                        SELECT s.* REPLACE (
+                                   CASE WHEN d.rule_id IS NULL THEN s.source_rule_id ELSE d.source_rule_id END AS source_rule_id,
+                                   CASE WHEN d.rule_id IS NULL THEN s.deprecated ELSE false END AS deprecated),
+                               d.client_id
+                        FROM rules_source s
+                        LEFT JOIN detection_rules d ON {same_rule}
+                        WHERE s.sync_rewrite
+                    """)
+                    conn.execute(f"DELETE FROM detection_rules d USING sync_rules s WHERE {same_rule}")
+                    conn.execute(f"INSERT INTO detection_rules ({col_list}, client_id) "
+                                 f"SELECT {col_list}, client_id FROM sync_rules")
+                    conn.execute("DROP TABLE sync_rules")
+                # The rules that are as they were keep their JSON and facts: only what changes without the
+                # rule is written. Plain columns cost next to nothing to update; the three long ones only
+                # where they differ. Never mitre_ids here: updating a list column rewrites the whole row,
+                # its JSON with it (a rule whose techniques differ was written in full above).
+                if len(rewritten) < len(df_final):
+                    score_names = [c for c in target_cols if c == 'score' or c.endswith('_score') or c.startswith('score_')]
+                    plain = (*score_names, 'last_updated', 'rule_search_time')
+                    conn.execute(f"UPDATE detection_rules d SET {', '.join(f'{c} = s.{c}' for c in plain)}, "
+                                 f"deprecated = false FROM rules_source s WHERE {same_rule} AND NOT s.sync_rewrite")
+                    longer = ('score_detail', 'rule_field_results', 'rule_last_run')
+                    conn.execute(f"UPDATE detection_rules d SET {', '.join(f'{c} = s.{c}' for c in longer)} "
+                                 f"FROM rules_source s WHERE {same_rule} AND NOT s.sync_rewrite AND ("
+                                 + " OR ".join(f"d.{c} IS DISTINCT FROM s.{c}" for c in longer) + ")")
                 conn.unregister('rules_source')
 
                 conn.execute("COMMIT")
                 _mark("upsert")
-                
+
                 count = len(df_final)
                 logger.info(
-                    f"Synced {count} detection rules to database "
-                    f"(replaced rules in scopes: {synced_scopes})"
+                    f"Synced {count} detection rules to database: {len(rewritten)} new or changed, "
+                    f"{count - len(rewritten)} as they were (scopes: {synced_scopes})"
                 )
 
                 if client_id and existing_by_key:
-                    changed = []
-                    for new_row in df_final.to_dict(orient='records'):
+                    changed_rows = []
+                    for new_row in df_final[df_final['sync_rewrite']].to_dict(orient='records'):
                         key = (
                             new_row.get('rule_id'),
                             new_row.get('siem_id'),
@@ -11374,12 +11672,12 @@ class DatabaseService:
 
                         raw_data = _parse_raw(new_row.get('raw_data'))
                         sync_utc = kibana_utc(raw_data.get('updated_at'))
-                        changed.append((key, field_diffs, sync_utc, utc_to_local(sync_utc),
-                                        raw_data.get('type') == 'wazuh'))
+                        changed_rows.append((key, field_diffs, sync_utc, utc_to_local(sync_utc),
+                                             raw_data.get('type') == 'wazuh'))
 
-                    since = min(((ts or datetime.now()) for _, _, _, ts, _ in changed), default=datetime.now())
-                    history = _recent_edits(conn, [c[0] for c in changed], since - timedelta(minutes=10)) if changed else {}
-                    for key, field_diffs, sync_utc, sync_ts, from_wazuh in changed:
+                    since = min(((ts or datetime.now()) for _, _, _, ts, _ in changed_rows), default=datetime.now())
+                    history = _recent_edits(conn, [c[0] for c in changed_rows], since - timedelta(minutes=10)) if changed_rows else {}
+                    for key, field_diffs, sync_utc, sync_ts, from_wazuh in changed_rows:
                         if _is_recent_local_edit_echo(history.get(key, []), field_diffs, sync_ts):
                             continue
 
@@ -11419,7 +11717,7 @@ class DatabaseService:
                             conn,
                         )
                     except Exception:
-                        logger.exception('Failed to record score snapshots for client_id=%s', client_id)
+                        logger.exception('Failed to record score snapshots for client %s', client_label(client_id))
                 
             except Exception as e:
                 try:
@@ -11430,11 +11728,17 @@ class DatabaseService:
                 raise
         
         _mark("snapshots")
-        # Checkpoint outside transaction context to avoid concurrency issues
+        # Checkpoint outside transaction context to avoid concurrency issues. DuckDB refuses it while another
+        # connection's query is still running beside the rows just updated; that isn't a failure: the rules
+        # are saved, and DuckDB checkpoints at a later commit. Said in the log, not raised as an error.
         try:
             if checkpoint:
                 with self.get_connection() as conn:
-                    conn.execute("CHECKPOINT")
+                    try:
+                        conn.execute("CHECKPOINT")
+                    except duckdb.TransactionException as exc:
+                        logger.info("The checkpoint after saving rules is put off (another query was running): %s",
+                                    str(exc).splitlines()[0])
         except Exception:
             pass  # Auto-checkpoint will handle it
 
@@ -11448,7 +11752,7 @@ class DatabaseService:
                          None, e.get('actor') or 'elastic', json.dumps(e['detail']), e.get('created_at') or datetime.now()]
                         for e in pending_sync_edit_events])
             except Exception:
-                logger.exception('Failed to record the edits Elastic sync found for client_id=%s', client_id)
+                logger.exception('Failed to record the edits Elastic sync found for client %s', client_label(client_id))
 
         _mark("events")
         logger.info("[perf] save_audit_results stages: " + " ".join(_stages))
@@ -11512,7 +11816,7 @@ class DatabaseService:
                             )
                             logger.info(
                                 f"Subtractive sync: deleted {before} ghost rules "
-                                f"from siem_id={siem_id} space='{space}'"
+                                f"from SIEM {siem_label(siem_id)} space '{space}'"
                             )
                             total_deleted += before
                 conn.execute("CHECKPOINT")
@@ -11547,8 +11851,8 @@ class DatabaseService:
             if before:
                 conn.execute(query, params)
                 logger.info(
-                    "Marked %d missing rule(s) deprecated for siem_id=%s space='%s'",
-                    before, siem_id, space,
+                    "Marked %d missing rule(s) deprecated for SIEM %s space '%s'",
+                    before, siem_label(siem_id), space,
                 )
             return before
 
@@ -11592,14 +11896,14 @@ class DatabaseService:
                     conn.execute(query, params)
                     logger.info(
                         "Mirror sync: marked %d missing rule(s) deprecated from "
-                        "siem_id=%s space='%s'",
-                        missing, siem_id, space,
+                        "SIEM %s space '%s'",
+                        missing, siem_label(siem_id), space,
                     )
                 return missing
             except Exception as e:
                 logger.error(
                     f"reconcile_rules_for_siem_space failed for "
-                    f"siem_id={siem_id} space='{space}': {e}"
+                    f"SIEM {siem_label(siem_id)} space '{space}': {e}"
                 )
                 return 0
 
@@ -11824,29 +12128,11 @@ class DatabaseService:
             new_client = dict(zip(
                 ["id", "name", "slug", "description", "is_default", "created_at", "updated_at"], row
             ))
-            # Seed Role Template defaults for the new client by copying from
-            # the default tenant (or, failing that, any tenant). Without this
-            # the client would start with an empty matrix and every page would
-            # 403 for ANALYST/ENGINEER users until an admin saved each cell.
+            # Its Role Templates start as the install-wide defaults (Settings → Management → Role defaults).
             try:
-                src = conn.execute(
-                    "SELECT id FROM clients WHERE is_default = true LIMIT 1"
-                ).fetchone()
-                if not src:
-                    src = conn.execute(
-                        "SELECT id FROM clients WHERE id != ? LIMIT 1", [new_client["id"]]
-                    ).fetchone()
-                if src:
-                    conn.execute(
-                        "INSERT INTO role_permissions "
-                        "(role_id, client_id, resource, can_read, can_write) "
-                        "SELECT role_id, ?, resource, can_read, can_write "
-                        "FROM role_permissions WHERE client_id = ? "
-                        "ON CONFLICT DO NOTHING",
-                        [new_client["id"], src[0]],
-                    )
+                self.seed_role_access(conn, new_client["id"])
             except Exception as exc:  # pragma: no cover - best effort
-                logger.warning(f"Could not seed role permissions for client {new_client['id']}: {exc}")
+                logger.warning(f"Could not seed role templates for client {client_label(new_client)}: {exc}")
             return new_client
 
     def update_client(self, client_id: str, **fields) -> Optional[Dict]:
@@ -11963,7 +12249,9 @@ class DatabaseService:
 
     # Every shared table with rows about one client (a client_id column). Deleting a client deletes
     # them all (#64); test/cicd_client_delete.py fails when a table with a client_id column is missing.
-    CLIENT_TABLES = ("user_clients", "user_roles", "role_permissions", "client_siem_map", "client_siem_configs",
+    CLIENT_TABLES = ("user_clients", "user_roles", "role_access", "role_access_upgrade", "role_permissions_legacy",
+                     "keycloak_mapping_clients",
+                     "client_siem_map", "client_siem_configs",
                      "client_gitlab_projects", "client_gitlab_map", "client_scoring_weights", "app_settings",
                      "api_keys", "sync_history", "diagnostic_runs", "rule_lifecycle_history",
                      "sigma_asset_assignments", "cti_connector_clients", "threat_actors")
@@ -12049,14 +12337,14 @@ class DatabaseService:
         """Get all users assigned to a client."""
         with self.get_shared_connection() as conn:
             rows = conn.execute(
-                "SELECT u.id, u.username, u.email, u.full_name, uc.is_default "
+                "SELECT u.id, u.username, u.email, u.full_name, uc.is_default, u.auth_provider "
                 "FROM users u JOIN user_clients uc ON u.id = uc.user_id "
                 "WHERE uc.client_id = ? ORDER BY u.username",
                 [client_id],
             ).fetchall()
             return [
                 {"id": r[0], "username": r[1], "email": r[2],
-                 "full_name": r[3], "is_default": r[4]}
+                 "full_name": r[3], "is_default": r[4], "auth_provider": r[5]}
                 for r in rows
             ]
 
@@ -12316,7 +12604,7 @@ class DatabaseService:
                 "SELECT s.id, s.label, s.siem_type, s.elasticsearch_url, s.kibana_url, "
                 "s.api_token_enc, "
                 "m.name, m.space, m.default_index, s.is_active, s.created_at, m.color, "
-                "COALESCE(m.all_rules, false), s.extra_config "
+                "COALESCE(m.all_rules, false), COALESCE(m.color_from_kibana, false), s.extra_config "
                 "FROM siem_inventory s JOIN client_siem_map m ON s.id = m.siem_id "
                 "WHERE m.client_id = ?"
             )
@@ -12328,7 +12616,8 @@ class DatabaseService:
             rows = conn.execute(query, params).fetchall()
             cols = ["id", "label", "siem_type", "elasticsearch_url", "kibana_url",
                 "api_token_enc",
-                "name", "space", "default_index", "is_active", "created_at", "color", "all_rules"]
+                "name", "space", "default_index", "is_active", "created_at", "color", "all_rules",
+                "color_from_kibana"]
             result = []
             for r in rows:
                 d = reveal_fields(dict(zip(cols, r[:-1])), "api_token_enc")
@@ -12343,11 +12632,14 @@ class DatabaseService:
             return result
 
     def link_client_siem(self, client_id: str, siem_id: str, name: str, space: str = None,
-                         default_index: Optional[str] = None, color: Optional[str] = None):
+                         default_index: Optional[str] = None, color: Optional[str] = None,
+                         color_from_kibana: bool = False):
         """Link a client to one SIEM+space destination from the inventory, under a chosen name.
 
         ``color`` identifies this destination on rule cards; when omitted, the next colour in
         ``DESTINATION_COLOR_PALETTE`` this client hasn't already used is assigned automatically.
+        ``color_from_kibana``: it takes its colour from its space in Kibana from now on
+        (``set_kibana_colors``; #132), ``color`` standing until Kibana gives one.
         """
         # Normalise empty/None space to 'default' (Kibana's built-in space)
         if not space or not str(space).strip():
@@ -12365,9 +12657,9 @@ class DatabaseService:
                     DESTINATION_COLOR_PALETTE[len(used) % len(DESTINATION_COLOR_PALETTE)],
                 )
             conn.execute(
-                "INSERT INTO client_siem_map (client_id, siem_id, space, name, default_index, color) "
-                "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
-                [client_id, siem_id, space, name, default_index_val, color_val],
+                "INSERT INTO client_siem_map (client_id, siem_id, space, name, default_index, color, color_from_kibana) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+                [client_id, siem_id, space, name, default_index_val, color_val, bool(color_from_kibana)],
             )
             # Bidirectional: also populate legacy client_siem_configs
             siem = conn.execute(
@@ -12447,7 +12739,7 @@ class DatabaseService:
             logger.warning(f"could not enumerate (siem_id, space) pairs prior to unlink: {exc}")
 
         self.unlink_client_siem(client_id, siem_id, space=space)
-        logger.info(f"SIEM {siem_id} ({space or 'all spaces'}) unlinked from client {client_id} by {actor}")
+        logger.info(f"SIEM {siem_label(siem_id)} ({space or 'all spaces'}) unlinked from client {client_label(client_id)} by {actor}")
 
         purged = 0
         if pairs:
@@ -12463,14 +12755,14 @@ class DatabaseService:
                             purged += int(row[0]) if row and row[0] is not None else 0
                         except Exception as exc:
                             # Most likely no detection_rules table on a never-synced client: nothing to purge.
-                            logger.debug(f"detection_rules purge skipped for client={client_id} "
-                                         f"siem={sid} space={sp}: {exc}")
+                            logger.debug(f"detection_rules purge skipped for client={client_label(client_id)} "
+                                         f"siem={siem_label(sid)} space={sp}: {exc}")
                             break
                 logger.info(f"ghost-rule purge: removed {purged} detection_rules rows "
-                            f"for client={client_id} pairs={pairs}")
+                            f"for client={client_label(client_id)} pairs={pairs}")
             except Exception as exc:
-                logger.warning(f"ghost-rule purge after SIEM unlink failed for client={client_id} "
-                               f"siem={siem_id} space={space or 'all'}: {exc}")
+                logger.warning(f"ghost-rule purge after SIEM unlink failed for client={client_label(client_id)} "
+                               f"siem={siem_label(siem_id)} space={space or 'all'}: {exc}")
         return purged
 
     def rename_client_siem(self, client_id: str, siem_id: str, space: str, name: str) -> Optional[str]:
@@ -12493,25 +12785,25 @@ class DatabaseService:
     def update_client_siem_destination(
         self, client_id: str, siem_id: str, space: str,
         name: Optional[str] = None, color: Optional[str] = None, default_index: Optional[str] = None,
-        all_rules: Optional[bool] = None,
+        all_rules: Optional[bool] = None, color_from_kibana: Optional[bool] = None,
     ) -> Optional[str]:
-        """Update a linked destination's name, colour, default index and/or (a Wazuh destination's)
-        whether it holds every Wazuh rule in one call --
-        backs the rule window's "..." edit menu. Any argument left ``None`` keeps its current
-        value. Returns an error message, or ``None`` on success. Like ``rename_client_siem``,
+        """Update a linked destination's name, colour, default index, (a Wazuh destination's)
+        whether it holds every Wazuh rule and/or whether it takes its colour from Kibana (#132) in
+        one call -- backs the rule window's "..." edit menu. Any argument left ``None`` keeps its
+        current value. Returns an error message, or ``None`` on success. Like ``rename_client_siem``,
         none of this touches rules, scores, validation or history -- all keyed by
         (rule_id, siem_id, space), never by name or colour.
         """
         space = space or "default"
         with self.get_shared_connection() as conn:
             existing = conn.execute(
-                "SELECT name, color, default_index, COALESCE(all_rules, false) FROM client_siem_map "
-                "WHERE client_id = ? AND siem_id = ? AND space = ?",
+                "SELECT name, color, default_index, COALESCE(all_rules, false), COALESCE(color_from_kibana, false) "
+                "FROM client_siem_map WHERE client_id = ? AND siem_id = ? AND space = ?",
                 [client_id, siem_id, space],
             ).fetchone()
             if not existing:
                 return "Linked SIEM destination not found."
-            cur_name, cur_color, cur_default_index, cur_all_rules = existing
+            cur_name, cur_color, cur_default_index, cur_all_rules, cur_from_kibana = existing
             new_name = cur_name
             if name is not None:
                 name = name.strip()
@@ -12523,12 +12815,38 @@ class DatabaseService:
             if default_index is not None:
                 new_default_index = default_index.strip() or None
             conn.execute(
-                "UPDATE client_siem_map SET name = ?, color = ?, default_index = ?, all_rules = ? "
+                "UPDATE client_siem_map SET name = ?, color = ?, default_index = ?, all_rules = ?, color_from_kibana = ? "
                 "WHERE client_id = ? AND siem_id = ? AND space = ?",
                 [new_name, new_color, new_default_index, cur_all_rules if all_rules is None else bool(all_rules),
+                 cur_from_kibana if color_from_kibana is None else bool(color_from_kibana),
                  client_id, siem_id, space],
             )
         return None
+
+    def set_kibana_colors(self, client_id: str, siem_id: str, colors: Dict[str, str]) -> int:
+        """Each of this client's destinations on ``siem_id`` that takes its colour from Kibana
+        (``color_from_kibana``, #132) gets its space's colour from ``colors`` (space id ->
+        ``#rrggbb``, as that SIEM's own Kibana draws it; a space not in it keeps the colour it
+        has). Keyed by (siem_id, space), never by space alone
+        (CLAUDE.md §6). Returns how many changed."""
+        if not colors:
+            return 0
+        changed = 0
+        with self.get_shared_connection() as conn:
+            rows = conn.execute(
+                "SELECT space, color FROM client_siem_map "
+                "WHERE client_id = ? AND siem_id = ? AND COALESCE(color_from_kibana, false)",
+                [client_id, siem_id],
+            ).fetchall()
+            for space, color in rows:
+                new = colors.get(space)
+                if new and (color or "").lower() != new.lower():
+                    conn.execute(
+                        "UPDATE client_siem_map SET color = ? WHERE client_id = ? AND siem_id = ? AND space = ?",
+                        [new, client_id, siem_id, space],
+                    )
+                    changed += 1
+        return changed
 
     # --- CTI Connectors (generic per-vendor framework, Migration 47) ---
 

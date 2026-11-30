@@ -301,7 +301,7 @@ def actor_window(request: Request, db: DbDep, user: CurrentUser, client_id: Acti
         **catalog.source_context("enterprise"),
         "source_meta": _source_meta(),
     }
-    if ttps and (user is None or user.can_write("page:baselines")):
+    if ttps and (user is None or user.can_write("coverage")):
         ctx.update(baseline_from=len(ttps), baseline_url="/api/heatmap/generate-baseline",
                    baseline_fields=[("actor_names", actor.name), ("actor_group_ids", gid)])
     return request.app.state.templates.TemplateResponse(request, "components/mitre_window.html", ctx)

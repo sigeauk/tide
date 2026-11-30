@@ -15,6 +15,7 @@ for review: ``settle_unchanged`` moves the rule to the new version at a sync.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 from typing import Any, Dict, List, Optional, Tuple
@@ -86,31 +87,60 @@ def _elastic_rules(conn, origins: Dict[Key, Dict[str, Any]]) -> Dict[str, Dict[s
     return er.get_rules(conn, (o["upstream_id"] for o in origins.values() if o["origin"] == "elastic"))
 
 
+def compared_as(content_hash: Optional[str], status: Dict[str, Any]) -> Optional[str]:
+    """What comparing a rule with its Elastic update depends on, as one value: the rule as TIDE holds it
+    (``rule_facts``' content hash), the update (which Elastic rule, its version for the rule's SIEM, its
+    content) and the TIDE comparing them. None for a rule whose facts aren't worked out: it is compared
+    every time."""
+    if not content_hash:
+        return None
+    from app.config import get_settings
+    parts = (content_hash, status.get("upstream_id"), status.get("to_version"), status.get("to_hash"),
+             get_settings().tide_version)
+    return hashlib.sha256("|".join(str(p) for p in parts).encode()).hexdigest()[:32]
+
+
+_KEYS_CTE = "WITH k AS (SELECT unnest(?::VARCHAR[]) AS r, unnest(?::VARCHAR[]) AS s, unnest(?::VARCHAR[]) AS sp) "
+_KEYS_JOIN = "JOIN k ON d.rule_id = k.r AND d.siem_id = k.s AND d.space = k.sp"
+
+
 def settle_unchanged(conn, keys: Optional[List[Key]] = None) -> int:
     """Move every rule (of ``keys``, or all) with an Elastic update that changes nothing compared
     to the new version, so it is not flagged for a review with nothing in it. Sigma updates are
-    left to the user: converting each again at every sync is too slow. Needs the tenant DB's pooled
-    connection (the reference DB attached). Returns how many were moved."""
+    left to the user: converting each again at every sync is too slow. A rule compared with its
+    update before and found to differ isn't compared again until the rule, the update or TIDE
+    changes (``compared_as``): only the rules to compare have their JSON read. Needs the tenant DB's
+    pooled connection (the reference DB attached). Returns how many were moved."""
     pending = {k: s for k, s in rule_origins.statuses(conn, keys).items()
                if s["state"] == "update" and s["origin"] == "elastic"}
     if not pending:
         return 0
     origins = rule_origins.get_bulk(conn, pending)
+    among = [[k[0] for k in pending], [k[1] for k in pending], [k[2] for k in pending]]
+    marks = {(r, s, sp): compared_as(held, pending[(r, s, sp)]) for r, s, sp, held in conn.execute(
+        f"{_KEYS_CTE}SELECT d.rule_id, d.siem_id, d.space, d.rule_content_hash FROM detection_rules d {_KEYS_JOIN}",
+        among).fetchall()}
+    todo = [k for k in pending if k in origins and (not marks.get(k) or marks[k] != origins[k].get("compared_as"))]
+    if not todo:
+        return 0
     raw = {(r, s, sp): data for r, s, sp, data in conn.execute(
-        "WITH k AS (SELECT unnest(?::VARCHAR[]) AS r, unnest(?::VARCHAR[]) AS s, unnest(?::VARCHAR[]) AS sp) "
-        "SELECT d.rule_id, d.siem_id, d.space, d.raw_data FROM detection_rules d "
-        "JOIN k ON d.rule_id = k.r AND d.siem_id = k.s AND d.space = k.sp",
-        [[k[0] for k in pending], [k[1] for k in pending], [k[2] for k in pending]]).fetchall()}
-    elastic = _elastic_rules(conn, origins)
-    settled = 0
-    for key, status in pending.items():
+        f"{_KEYS_CTE}SELECT d.rule_id, d.siem_id, d.space, d.raw_data FROM detection_rules d {_KEYS_JOIN}",
+        [[k[0] for k in todo], [k[1] for k in todo], [k[2] for k in todo]]).fetchall()}
+    elastic = _elastic_rules(conn, {k: origins[k] for k in todo})
+    settled, differ = 0, []
+    for key in todo:
         deployed = json.loads(raw[key]) if isinstance(raw.get(key), str) else raw.get(key)
-        if not deployed or key not in origins:
+        if not deployed:
             continue
         payload, _ = upstream_payload(conn, origins[key], deployed, elastic)
-        if payload is not None and not build_rule_diff(deployed, payload):
-            rule_origins.mark_current(conn, key, version=status.get("to_version"), how="unchanged")
+        if payload is None:
+            continue
+        if not build_rule_diff(deployed, payload):
+            rule_origins.mark_current(conn, key, version=pending[key].get("to_version"), how="unchanged")
             settled += 1
+        else:
+            differ.append((key, marks.get(key)))
+    rule_origins.note_compared(conn, differ)
     if settled:
         logger.info("Moved %d rule(s) to an Elastic version that changes nothing compared", settled)
     return settled

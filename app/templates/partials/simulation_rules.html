@@ -5,12 +5,12 @@
 <div id="sim-rules-{{ s.id }}"{% if oob %} hx-swap-oob="true"{% endif %}>
 {% if rules %}
 <div class="sys-table-wrap">
-<table class="rules-table">
+<table class="rules-table sim-rules">
     <thead><tr><th>Rule</th><th>Scenario</th><th>In its space</th><th>Alerts</th></tr></thead>
     <tbody>
     {% for r in rules %}
-        <tr>
-            <td>{{ r.name }}</td>
+        <tr class="rule-row">
+            <td class="rt-name">{{ r.name }}</td>
             <td>{{ names.get(r.scenario, r.scenario) }}</td>
             <td>{% if r.state == 'created' %}Created{% else %}<span title="{{ r.note }}">Not created</span>{% endif %}</td>
             <td>{{ r.alerts if r.alerts is not none else ('counted when it ends' if s.state != 'ended' else '—') }}</td>

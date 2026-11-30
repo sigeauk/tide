@@ -8,7 +8,7 @@
 {% from "macros/icons.html" import icon %}
 
 {% macro help_button(topic, tip='') -%}
-{%- if not user or user.can_read('page:documentation') -%}
+{%- if not user or user.can_read('docs') -%}
 <button type="button" name="Help" class="help-btn" title="Help with this page{% if tip %} ({{ tip }}){% endif %}" aria-label="Help with this page"
         hx-get="/settings/docs/help/{{ topic }}" hx-target="#help-panel-container" hx-swap="innerHTML">{{ icon('help-circle', '18') }}</button>
 {%- endif -%}

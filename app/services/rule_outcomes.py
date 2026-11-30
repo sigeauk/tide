@@ -24,6 +24,9 @@ import logging
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+from app.services import many_rows
+from app.services.rule_facts import object_id_sql, ready
+
 logger = logging.getLogger(__name__)
 
 Key = Tuple[str, str, str]          # (rule_id, siem_id, space)
@@ -288,9 +291,8 @@ def store(conn, siem_id: str, space: str, result: Dict[str, Any], cases: Dict[st
         k = (uuid, day, source, outcome)
         counts[k] = counts.get(k, 0) + n
     conn.execute("DELETE FROM rule_outcome_counts WHERE siem_id = ? AND space = ?", [siem_id, space])
-    if counts:
-        conn.executemany("INSERT INTO rule_outcome_counts VALUES (?, ?, ?, ?, ?, ?, ?)",
-                         [[siem_id, space, u, d, s, o, n] for (u, d, s, o), n in counts.items()])
+    many_rows.insert(conn, "INSERT INTO rule_outcome_counts",
+                     [[siem_id, space, u, d, s, o, n] for (u, d, s, o), n in counts.items()])
     if cases_ok:
         latest: Dict[str, List[Tuple[str, int]]] = {}
         for (uuid, case), n in in_case.items():
@@ -301,8 +303,7 @@ def store(conn, siem_id: str, space: str, result: Dict[str, Any], cases: Dict[st
             held.sort(key=lambda cn: _parse_time(closed[cn[0]].get("closed_at")) or datetime.min, reverse=True)
             keep += [[siem_id, space, uuid, case, case_outcome.get(case), _parse_time(closed[case].get("closed_at")), n,
                       len(rules_of.get(case, ())) > 1] for case, n in held[:LATEST_CASES]]
-        if keep:
-            conn.executemany("INSERT INTO rule_outcome_cases VALUES (?, ?, ?, ?, ?, ?, ?, ?)", keep)
+        many_rows.insert(conn, "INSERT INTO rule_outcome_cases", keep)
     out: Dict[str, int] = {}
     for (_u, _d, source, _o), n in counts.items():
         out[source] = out.get(source, 0) + n
@@ -317,7 +318,7 @@ def _has(conn, table: str) -> bool:
 
 
 _JOIN = ("FROM detection_rules d JOIN rule_outcome_counts c ON c.siem_id = d.siem_id AND c.space = d.space "
-         "AND c.rule_uuid = json_extract_string(d.raw_data, '$.id') ")
+         f"AND c.rule_uuid = {object_id_sql('d')} ")
 
 
 def _keys_sql(keys: List[Key]) -> Tuple[str, list]:
@@ -334,6 +335,7 @@ def by_rule(conn, keys: Iterable[Key], first: date, last: date) -> Dict[Key, Dic
         return {}
     where, params = _keys_sql(keys)
     out: Dict[Key, Dict[str, Dict[str, int]]] = {}
+    ready(conn)
     for rule_id, siem_id, space, source, outcome, n in conn.execute(
             "SELECT d.rule_id, d.siem_id, d.space, c.source, c.outcome, sum(c.alerts) " + _JOIN
             + "WHERE c.day BETWEEN ? AND ?" + where + " GROUP BY ALL", [first, last, *params]).fetchall():
@@ -362,6 +364,7 @@ def last_true_positive(conn, key: Key) -> Optional[date]:
     if not _has(conn, "rule_outcome_counts"):
         return None
     where, params = _keys_sql([key])
+    ready(conn)
     row = conn.execute("SELECT max(c.day) " + _JOIN + "WHERE c.outcome = 'true_positive' AND c.source IN "
                        "('kibana_reason', 'kibana_tag', 'kibana_case')" + where, params).fetchone()
     return row[0] if row else None
@@ -373,9 +376,10 @@ def latest_cases(conn, key: Key, kibana_url: str = "") -> List[Dict[str, Any]]:
     from app.services.rule_tuning import OUTCOMES
     if not _has(conn, "rule_outcome_cases"):
         return []
+    ready(conn)
     rows = conn.execute(
         "SELECT o.case_id, o.outcome, o.closed_at, o.alerts, o.mixed FROM detection_rules d JOIN rule_outcome_cases o "
-        "ON o.siem_id = d.siem_id AND o.space = d.space AND o.rule_uuid = json_extract_string(d.raw_data, '$.id') "
+        f"ON o.siem_id = d.siem_id AND o.space = d.space AND o.rule_uuid = {object_id_sql('d')} "
         "WHERE d.rule_id = ? AND d.siem_id = ? AND d.space = ? ORDER BY o.closed_at DESC NULLS LAST", list(key)).fetchall()
     base = (kibana_url or "").rstrip("/")
     space = key[2]

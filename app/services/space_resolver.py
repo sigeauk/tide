@@ -24,7 +24,8 @@ gets to see what we just discovered without a dedicated refresh click.
 from __future__ import annotations
 
 import logging
-from typing import Optional, Tuple, Set
+import re
+from typing import Dict, Optional, Tuple, Set
 
 import requests as _requests
 import urllib3 as _urllib3
@@ -32,6 +33,8 @@ import urllib3 as _urllib3
 from app.services.tls import siem_verify
 
 _urllib3.disable_warnings(_urllib3.exceptions.InsecureRequestWarning)
+
+from app.log import siem_label
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +56,90 @@ def _live_lookup(kibana_url: str, api_token: str,
     ids, or ``None`` if Kibana refused / was unreachable. Caller decides
     whether to fall back further.
     """
+    data = _spaces_json(kibana_url, api_token, timeout)
+    if data is None:
+        return None
+    return {
+        s.get("id") for s in data
+        if isinstance(s, dict) and s.get("id")
+    }
+
+
+_HEX = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
+
+
+def _hex6(value) -> Optional[str]:
+    """A colour as Kibana keeps it (``#abc`` or ``#aabbcc``) as ``#aabbcc``, the one form a colour
+    box takes; ``None`` for anything else."""
+    if not isinstance(value, str) or not _HEX.match(value.strip()):
+        return None
+    h = value.strip().lower()
+    return "#" + "".join(c * 2 for c in h[1:]) if len(h) == 4 else h
+
+
+# A space without a colour of its own is drawn by Kibana in one it picks from the space's name: the
+# first character (a blank name counts as "a") picks one of ten from Elastic's chart palette, which
+# is its theme's (the spaces plugin's getSpaceColor). Kibana 8's is read from 8.19.11 itself;
+# Kibana 9's (its Borealis theme) from Elastic's own source.
+_KIBANA_8_PALETTE = ("#54b399", "#6092c0", "#d36086", "#9170b8", "#ca8eae",
+                     "#d6bf57", "#b9a888", "#da8b45", "#aa6556", "#e7664c")
+_KIBANA_9_PALETTE = ("#00bda0", "#93f0d9", "#61a2ff", "#bfdbff", "#ee72a6",
+                     "#ffc7db", "#f6726a", "#ffc9c2", "#eaae01", "#fcd883")
+
+
+def kibana_drawn_color(name: Optional[str], version: Optional[str] = None) -> str:
+    """The colour Kibana draws a space named ``name`` in when it has no colour of its own, on that
+    Kibana ``version`` ("9.1.0"; Kibana 8's when it isn't known)."""
+    try:
+        major = int(str(version or "").split(".")[0])
+    except ValueError:
+        major = 8
+    palette = _KIBANA_9_PALETTE if major >= 9 else _KIBANA_8_PALETTE
+    return palette[(ord(name[0]) if name else 97) % len(palette)]
+
+
+def kibana_space_colors(db, siem_id: str, *, kibana_url: Optional[str] = None,
+                        api_token: Optional[str] = None, version: Optional[str] = None) -> Optional[Dict[str, str]]:
+    """The colour each space on this SIEM has in Kibana (#132): space id -> ``#rrggbb``, its own or,
+    without one, the one Kibana draws it in (``kibana_drawn_color``, for ``version``, asked of
+    Kibana when not given and needed). ``None`` when TIDE couldn't ask: a Wazuh manager, no
+    address or key, or Kibana didn't answer. One ``GET /api/spaces/space`` on that SIEM's own
+    Kibana, so a space is only ever matched on its own SIEM (CLAUDE.md §6)."""
+    if kibana_url is None or api_token is None:
+        try:
+            row = db.get_siem_inventory_item(siem_id) or {}
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("space_resolver(%s): inventory lookup failed: %r", siem_label(siem_id), exc)
+            return None
+        if row.get("siem_type") == "wazuh":
+            return None
+        kibana_url = kibana_url or row.get("kibana_url")
+        api_token = api_token or row.get("api_token_enc")
+    data = _spaces_json(kibana_url, api_token)
+    if data is None:
+        return None
+    spaces = [s for s in data if isinstance(s, dict) and s.get("id")]
+    if version is None and any(not _hex6(s.get("color")) for s in spaces):
+        from app import elastic_helper
+        version = elastic_helper.kibana_version(kibana_url, api_token)
+    return {s["id"]: _hex6(s.get("color")) or kibana_drawn_color(s.get("name"), version) for s in spaces}
+
+
+def refresh_kibana_colors(db, client_id: str, siem_id: str, *, kibana_url: Optional[str] = None,
+                          api_token: Optional[str] = None, version: Optional[str] = None) -> int:
+    """A sync's step (#132): this client's destinations on this SIEM that take their colour from
+    Kibana get their spaces' colours again (``version``: the Kibana version the sync just read).
+    Asks Kibana only when one of them does; Kibana not answering leaves the colours as they are.
+    Returns how many changed."""
+    if not any(d.get("id") == siem_id and d.get("color_from_kibana") for d in db.get_client_siems(client_id) or []):
+        return 0
+    colors = kibana_space_colors(db, siem_id, kibana_url=kibana_url, api_token=api_token, version=version)
+    return db.set_kibana_colors(client_id, siem_id, colors) if colors is not None else 0
+
+
+def _spaces_json(kibana_url: str, api_token: str, timeout: float = 10.0) -> Optional[list]:
+    """``GET /api/spaces/space`` on one Kibana: its spaces as it gives them, or ``None`` if it
+    refused or couldn't be reached."""
     url = (kibana_url or "").rstrip("/")
     if not url or not api_token:
         return None
@@ -83,10 +170,7 @@ def _live_lookup(kibana_url: str, api_token: str,
     except Exception as exc:  # noqa: BLE001
         logger.warning("space_resolver: response was not JSON: %s", exc)
         return None
-    return {
-        s.get("id") for s in data
-        if isinstance(s, dict) and s.get("id")
-    }
+    return data if isinstance(data, list) else None
 
 
 def resolve_spaces(
@@ -111,7 +195,7 @@ def resolve_spaces(
         mapped = set(db.get_siem_spaces(siem_id) or [])
     except Exception as exc:  # noqa: BLE001
         logger.warning(
-            "space_resolver(%s): get_siem_spaces failed: %r", siem_id, exc
+            "space_resolver(%s): get_siem_spaces failed: %r", siem_label(siem_id), exc
         )
         mapped = set()
     if mapped:
@@ -149,7 +233,7 @@ def resolve_discoverable_spaces(
     except Exception as exc:  # noqa: BLE001
         logger.debug(
             "space_resolver(%s): get_siem_spaces_cached failed: %r",
-            siem_id, exc,
+            siem_label(siem_id), exc,
         )
         persisted = set()
 
@@ -163,7 +247,7 @@ def resolve_discoverable_spaces(
             except Exception as exc:  # noqa: BLE001
                 logger.warning(
                     "space_resolver(%s): inventory lookup failed: %r",
-                    siem_id, exc,
+                    siem_label(siem_id), exc,
                 )
                 row = {}
             if row.get("siem_type") == "wazuh":
@@ -200,7 +284,7 @@ def _settle(db, siem_id: str, live: Optional[Set[str]], persisted: Set[str],
     except Exception as exc:  # noqa: BLE001
         logger.debug(
             "space_resolver(%s): save_siem_spaces failed: %r",
-            siem_id, exc,
+            siem_label(siem_id), exc,
         )
     return live, REASON_LIVE
 
@@ -215,7 +299,7 @@ def resolve_mapped_spaces(db, siem_id: str) -> Tuple[Set[str], str]:
         mapped = set(db.get_siem_spaces(siem_id) or [])
     except Exception as exc:  # noqa: BLE001
         logger.warning(
-            "space_resolver(%s): get_siem_spaces failed: %r", siem_id, exc
+            "space_resolver(%s): get_siem_spaces failed: %r", siem_label(siem_id), exc
         )
         mapped = set()
     if mapped:

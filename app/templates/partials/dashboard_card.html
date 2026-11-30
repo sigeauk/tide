@@ -1,32 +1,46 @@
 {#
-  One Dashboard card: ``card`` is a title or text block ({type, w, text}) or a section ({type:
+  One Dashboard card: ``card`` is a title or text block ({type, w, text}), one of Home's lists
+  ({type: "list", list, w}, with ``view`` what Home worked out for it: app/api/dashboard.py
+  list_view), or a section ({type:
   "section", source, w, name, metrics, filters, compare}) with ``view``, what its source worked
-  out (app/api/dashboard.py section_view). With ``editing`` set, the card carries the editor's
-  controls: a section shows its name, which cards it shows, its source page's filters and, where
-  its cards can show a change, what they compare with, above a preview that follows them.
+  out (app/api/dashboard.py section_view). A card is ``w`` twelfths of the page wide and, where it
+  has been given a height, ``h`` rows tall (a list or a text block scrolls inside it; a section's
+  tiles grow to fill it, and it is never shorter than they need); otherwise as tall as what it shows.
+  With ``editing`` set, the card looks as it will when saved and carries the editor's controls over
+  it: its tools (move, options, remove) and the corner that resizes it (macros/dashboard.html). A
+  section's options (its name and icon, which cards it shows, its source page's filters and, where
+  its cards can show a change, what they compare with) are in a panel that opens beside the page
+  for the section chosen (app.js, "Dashboard editor"); its figures follow them as they change.
 #}
 {% from "macros/icons.html" import icon, icon_text %}
-{% from "macros/dashboard.html" import card_tools %}
+{% from "macros/dashboard.html" import card_tools, resize_handle, layout_choice %}
+{% from "components/window_ui.html" import section_title %}
 {% set kind = card.type %}
+{# What every card carries: its width's class, and a height when it has one (a custom property: the
+   one inline style a template may have). #}
+{% set sized = 'dash-w-' ~ card.w ~ (' dash-card--fixed' if card.h else '') %}
 {% if kind == 'title' %}
-<div class="dash-card dash-card--title dash-w-{{ card.w }}" data-dash-card data-type="title" data-w="{{ card.w }}">
+<div class="dash-card dash-card--title {{ sized }}" data-dash-card data-type="title" data-w="{{ card.w }}" data-h="0">
     {% if editing %}
     <div class="dash-card__head">
         <input type="text" class="form-input dash-title-input" data-dash-text maxlength="{{ text_limits.title }}"
                value="{{ card.text or '' }}" placeholder="Title" aria-label="Title text">
-        {{ card_tools('title', card.w) }}
+        {{ card_tools('title') }}
     </div>
+    {{ resize_handle('title', tall=false) }}
     {% else %}
     <h2 class="dash-title">{{ card.text }}</h2>
     {% endif %}
 </div>
 
 {% elif kind == 'text' %}
-<div class="overview-section dash-card dash-card--text dash-w-{{ card.w }}" data-dash-card data-type="text" data-w="{{ card.w }}">
+<div class="overview-section dash-card dash-card--text {{ sized }}" data-dash-card data-type="text" data-w="{{ card.w }}"
+     data-h="{{ card.h or 0 }}"{% if card.h %} style="--dash-h: {{ card.h }}"{% endif %}>
     {% if editing %}
-    <div class="dash-card__head dash-card__head--end">{{ card_tools('text block', card.w) }}</div>
+    <div class="dash-card__head dash-card__head--end">{{ card_tools('text block') }}</div>
     <textarea class="form-input dash-text-input" data-dash-text maxlength="{{ text_limits.text }}" rows="4"
               placeholder="Text" aria-label="Text block">{{ card.text or '' }}</textarea>
+    {{ resize_handle('text block') }}
     {% else %}
     <p class="dash-text">{{ card.text }}</p>
     {% endif %}
@@ -36,26 +50,33 @@
 {% set src = sources[card.source] %}
 {% set shown_name = card.name or view.default_name or src.label %}
 {% set shown_icon = card.icon or src.icon %}
-<section class="overview-section dash-card dash-w-{{ card.w }}" data-dash-card data-type="section"
-         data-source="{{ card.source }}" data-icon="{{ card.icon or '' }}" data-w="{{ card.w }}" aria-label="{{ shown_name }}">
+{# Connected Services and Built-in data list things, so in a height they Scroll or Fit (data-layout, as a list does). #}
+<section class="overview-section dash-card {{ sized }}" data-dash-card data-type="section"
+         data-source="{{ card.source }}" data-icon="{{ card.icon or '' }}" data-w="{{ card.w }}"
+         {% if card.source in fit_sources %}data-layout="{{ 'fit' if card.fit else 'scroll' }}" {% endif %}data-h="{{ card.h or 0 }}"{% if card.h %} style="--dash-h: {{ card.h }}"{% endif %} aria-label="{{ shown_name }}">
     <div class="dash-card__head">
-        {% if editing %}
-        {# The section's icon: opens the shared icon picker (pages/core/dashboard.html). #}
-        <span class="dash-iconwrap">
-            <button name="Choose Section Icon" type="button" class="dash-iconbtn" data-dash-icon-toggle
-                    aria-haspopup="dialog" aria-expanded="false" title="Choose this section's icon" aria-label="Choose this section's icon"
-                    data-default-icon="{{ src.icon }}">{{ icon(shown_icon, '20') }}</button>
-        </span>
-        <input type="text" class="form-input dash-name-input" data-dash-name maxlength="{{ name_limit }}"
-               value="{{ card.name }}" placeholder="{{ view.default_name or src.label }}" aria-label="Section name">
-        {{ card_tools(shown_name, card.w) }}
-        {% else %}
-        <h2><span class="dash-card__icon" data-icon-name="{{ shown_icon }}">{{ icon(shown_icon, '20') }}</span> {{ shown_name }}</h2>
-        {% endif %}
+        <h2><span class="dash-card__icon" data-dash-shown-icon data-icon-name="{{ shown_icon }}">{{ icon(shown_icon, '20') }}</span> <span data-dash-shown-name>{{ shown_name }}</span></h2>
+        {% if editing %}{{ card_tools(shown_name, options=true) }}{% endif %}
     </div>
     {% if editing %}
     {% set f = card.filters or {} %}
-    <div class="dash-settings" data-dash-settings>
+    {# The section's options: kept here, hidden, and moved into the page's options panel while the
+       section is the one chosen (pages/core/dashboard.html; app.js dashOpen). A card is a CSS
+       container, so nothing inside it can be fixed to the window: hence the move. #}
+    <div class="dash-settings" data-dash-settings hidden>
+        <fieldset class="dash-settings__group">
+            <legend>Name and icon</legend>
+            <div class="dash-settings__name">
+                {# The section's icon: opens the shared icon picker (pages/core/dashboard.html). #}
+                <span class="dash-iconwrap">
+                    <button name="Choose Section Icon" type="button" class="dash-iconbtn" data-dash-icon-toggle
+                            aria-haspopup="dialog" aria-expanded="false" title="Choose this section's icon" aria-label="Choose this section's icon"
+                            data-default-icon="{{ src.icon }}">{{ icon(shown_icon, '20') }}</button>
+                </span>
+                <input type="text" class="form-input dash-name-input" data-dash-name maxlength="{{ name_limit }}"
+                       value="{{ card.name }}" placeholder="{{ view.default_name or src.label }}" aria-label="Section name">
+            </div>
+        </fieldset>
         <fieldset class="dash-settings__group">
             <legend>Cards</legend>
             <div class="dash-settings__checks">
@@ -176,8 +197,41 @@
             </div>
         </fieldset>
         {% endif %}
+        {% if card.source in fit_sources %}{{ layout_choice(card) }}{% endif %}
     </div>
     {% endif %}
     <div class="metrics-grid" data-dash-preview>{% include "partials/dashboard_section.html" %}</div>
+    {% if editing %}{{ resize_handle(shown_name) }}{% endif %}
+</section>
+
+{% elif kind == 'list' and card.list in home_lists %}
+{# One of Home's lists (partials/home_list.html), drawn as Home always drew it: the same card, the same
+   name for the tests, and a title that folds it away, remembered under the grid's tide.homeFolds. It
+   shows what Home shows. Its options: its Layout in a height (data-layout: Scroll, or Fit) and, as it
+   scrolls, Items shown (data-shown, how many rows show). In the editor it doesn't fold, its rows past
+   Items shown are drawn hidden, for app.js to show as the options change (dashLayout), and added there
+   its rows load as a section's cards do (app.js dashPreview). #}
+{% set heading = home_lists[card.list] %}
+{% set counted = view.count is defined and not view.failed and not view.denied and not view.pending %}
+{% set NAMES = {'monitoring': 'Home Rule Monitoring', 'tuning': 'Home Tuning', 'reviews': 'Home Reviews',
+                'validations': 'Home Validations', 'issues': 'Home GitLab Issues'} %}
+<section name="{{ NAMES[card.list] }}" class="card card-padded sys-section dash-card dash-card--list {{ sized }}" data-dash-card data-type="list"
+         data-list="{{ card.list }}" data-layout="{{ 'fit' if card.fit else 'scroll' }}" data-shown="{{ card.shown or home_shown }}" data-w="{{ card.w }}" data-h="{{ card.h or 0 }}"{% if card.h %} style="--dash-h: {{ card.h }}"{% endif %}
+         {% if not editing %}data-fold="{{ card.list }}"{% endif %} aria-label="{{ heading[0] }}">
+    <div class="sys-section__head dash-card__head">
+        {% if editing %}
+        <h2 class="section-title sys-section__title">{{ icon(heading[1], '18') }} <span data-dash-shown-name>{{ heading[0] }}</span></h2>
+        {{ card_tools(heading[0], options=true, what='how many rows ' ~ heading[0] ~ ' shows and how it fits its height') }}
+        {% else %}
+        {{ section_title(heading[0], heading[1], view.count if counted else none) }}
+        {% endif %}
+    </div>
+    {% if editing %}
+    <div class="dash-settings" data-dash-settings hidden>{{ layout_choice(card, shown=card.shown or home_shown, most=home_most) }}</div>
+    {% endif %}
+    <div class="sys-section__body dash-list" data-dash-preview>
+    {% with home_key = card.list, home_list = view, list_shown = home_most if card.fit else (card.shown or home_shown), list_keep = editing %}{% include "partials/home_list.html" %}{% endwith %}
+    </div>
+    {% if editing %}{{ resize_handle(heading[0]) }}{% endif %}
 </section>
 {% endif %}

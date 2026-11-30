@@ -32,7 +32,7 @@
     <div class="rh-more" data-more>
         {{ more_button('More actions', title='Create a baseline, add a Sigma rule of your own', attrs='name="Sigma Actions"') }}
         <div class="rh-more__menu" role="menu" hidden>
-            {% if not user or user.can_write('page:baselines') %}
+            {% if not user or user.can_write('coverage') %}
             <button name="Create Baseline" type="button" role="menuitem" class="rh-more__item"
                     hx-get="/api/baselines/from-rules/sigma" hx-include="#sigma-filters" hx-target="#modal-container" hx-swap="innerHTML"
                     title="Make a baseline of the rules the browser lists, one technique per rule">

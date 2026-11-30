@@ -9,8 +9,9 @@ answer, or one of its numbers. A question whose answer is reasoning rather than 
 false) only needs its blocks to run. KQL runs through ES|QL's KQL() function.
 
 The answers' searches are written for the namespace AUTHORED_NAMESPACE (FROM logs-iis.access-botes);
-Target reads them for a simulation's own namespace, or for a private index. check_fresh() replays a
-scenario into a private index at full speed, checks it, and deletes the index.
+Target reads them for a simulation's own data streams (its index prefix and namespace), or for a
+private index. check_fresh() replays a scenario into a private index at full speed, checks it, and
+deletes the index.
 """
 
 from __future__ import annotations
@@ -22,6 +23,7 @@ from dataclasses import dataclass, field
 from app.services.sim import packs, replay
 
 AUTHORED_NAMESPACE = "botes"      # the namespace the answers' searches name
+AUTHORED_PREFIX = "logs"          # and the index prefix
 KQL_ROWS = 50                     # documents fetched for a KQL block, to look for the answer in
 CELLS = 200                       # rows of an ES|QL result looked through
 
@@ -58,21 +60,21 @@ def answer_found(rule: dict, cells: list) -> bool:
 
 
 class Target:
-    """Where a scenario's searches run: its events in a namespace's data streams (one replay of them),
-    or in a private index."""
+    """Where a scenario's searches run: its events in a simulation's data streams (its index prefix and
+    namespace; one replay of them), or in a private index."""
 
-    def __init__(self, scenario: str, *, namespace: str = AUTHORED_NAMESPACE, index: str | None = None,
-                 run_id: str | None = None):
-        self.scenario, self.namespace, self.index, self.run_id = scenario, namespace, index, run_id
+    def __init__(self, scenario: str, *, namespace: str = AUTHORED_NAMESPACE, prefix: str = AUTHORED_PREFIX,
+                 index: str | None = None, run_id: str | None = None):
+        self.scenario, self.namespace, self.prefix, self.index, self.run_id = scenario, namespace, prefix, index, run_id
 
     @property
     def everything(self) -> str:
-        return self.index or f"logs-*-{self.namespace}"
+        return self.index or replay.streams(self.prefix, self.namespace)
 
     def source(self, name: str) -> str:
-        """A data stream as the answers name it (logs-<dataset>-botes), in this target's namespace."""
-        m = re.fullmatch(rf"logs-(.+)-{AUTHORED_NAMESPACE}", name)
-        return f"logs-{m.group(1)}-{self.namespace}" if m else name
+        """A data stream as the answers name it (logs-<dataset>-botes), in this target's data streams."""
+        m = re.fullmatch(rf"{AUTHORED_PREFIX}-(.+)-{AUTHORED_NAMESPACE}", name)
+        return replay.stream(self.prefix, m.group(1), self.namespace) if m else name
 
     def esql(self, query: str) -> str:
         m = re.match(r"(?is)FROM\s+([^|]+?)(\s+METADATA[^|]*)?(\||$)", query)
@@ -82,8 +84,8 @@ class Target:
         rest = query[m.end(1):]
         conds = []
         if self.index:
-            datasets = [d.group(1) for s in sources if s != f"logs-*-{AUTHORED_NAMESPACE}"
-                        and (d := re.fullmatch(rf"logs-(.+)-{AUTHORED_NAMESPACE}", s))]
+            datasets = [d.group(1) for s in sources if s != replay.streams(AUTHORED_PREFIX, AUTHORED_NAMESPACE)
+                        and (d := re.fullmatch(rf"{AUTHORED_PREFIX}-(.+)-{AUTHORED_NAMESPACE}", s))]
             if datasets:
                 conds.append(" OR ".join(f'event.dataset == "{d}"' for d in datasets))
             head = f"FROM {self.index}"

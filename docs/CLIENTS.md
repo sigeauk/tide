@@ -100,16 +100,41 @@ A **destination** is one space of one SIEM, linked to the client with a name and
 3. Optionally set a **Default index pattern**, which a rule created there starts with, and which **Use the default index** puts in place of a deployed or edited rule's own (Elastic only). Without one, a new rule starts with the index patterns the space searches by default in Kibana.
 4. Click **Link SIEM**. Link as many spaces of as many SIEMs as the client uses.
 
-**Edit**, in the **⋮** beside a destination, changes its **Name**, **Default index** and **Card colour** (the colour on its rules' cards and tags). Renaming a destination never touches its rules, scores or validation. A Wazuh destination has **Include every Wazuh rule** in place of a default index: off, it holds the rules with an ATT&CK technique and your own; on, every rule Wazuh has (thousands more), from the next sync.
+**Edit**, in the **⋮** beside a destination, changes its **Name**, **Default index** and **Card colour** (the colour on its rules' cards and tags). **Match its colour in Kibana** gives it its space's colour in Kibana, read when you save and again at every sync; picking a colour makes it your own instead. It is ticked when you link a destination, and on the space a simulation links for itself. A space with no colour set in Kibana gets the one Kibana draws it in, worked out from the space's name as Kibana does. Renaming a destination never touches its rules, scores or validation. A Wazuh destination has **Include every Wazuh rule** in place of a default index: off, it holds the rules with an ATT&CK technique and your own; on, every rule Wazuh has (thousands more), from the next sync.
 
 ## Assign users and roles
 
 1. On the client's page, under **Users**, open the **⋮** on **Assigned users** and choose **Manage users**.
 2. Pick a user and tick their **Roles on this client**, then **Assign user**.
 
-To change an assigned user's roles, tick or untick them in their row of **Assigned users**: each change is saved at once. **Remove from client**, in the row's **⋮**, takes them off the client.
+**Assigned users** lists each user's roles on the client. To change them, open the user's **⋮**, choose **Edit roles**, tick the roles they should have and **Save**. **Remove from client**, in the same **⋮**, takes them off the client.
 
-A user can hold several roles on a client, and different roles on different clients. What each role may read and change on each page is set in the client's **Role Templates**. Users themselves are created under **Tenants & Users → Users**, or by single sign-on.
+To see or change every client someone is on, open **Settings → Management → Tenants & users → Users**, the person's **⋮**, then **Clients**: tick their clients and **Save**.
+
+A user can hold several roles on a client, and different roles on different clients. What each role can open and change is set in the client's **Role Templates** (see [Choose what each role can do](#choose-what-each-role-can-do)). Users themselves are created under **Tenants & Users → Users**, or by single sign-on.
+
+Someone who signs in with Keycloak gets their start from its **Role mapping** (see [Give roles from Keycloak groups](CONFIGURATION.md#give-roles-from-keycloak-groups)); after that they are added and their roles set here, as anyone else's. In **Manage users**, picking them ticks their starting role, and their **SSO** badge in **Source** shows it on hover.
+
+## Choose what each role can do
+
+On the client's page, under **Users**, **Role Templates** has a row for each group of pages and a column for each role. A user can do whatever any of their roles on that client allows.
+
+| Group | Pages | **Read & write** also lets them |
+|-------|-------|--------------------------------|
+| Overview | Home, Dashboard | edit the client's dashboards |
+| Systems & coverage | Systems, Baselines, Detection Backlog, CVE Overview | change systems and baselines, and map rules to their techniques |
+| Detection rules | Rule Health, Rule Monitoring, the rule window | change rules in TIDE and the SIEM; move, duplicate and merge them |
+| Rule Tuning | Rule Tuning | record outcomes, mark rules tuned, raise GitLab issues and mute Rule Monitoring's findings |
+| Libraries & hunting | Sigma Rules, Elastic Rules, Hunting | deploy rules and save hunts |
+| Threats & MITRE | Threat Landscape, Heatmap, MITRE ATT&CK | sync threat actors |
+| Simulations | Simulations | start, run and end them |
+| Documentation | Documentation, Changelog | (nothing to change) |
+
+1. For Engineer, Analyst and Sim Admin, choose **None**, **Read** or **Read & write** in each group's row. Each choice is saved at once, and applies from that user's next page.
+2. Admin always has **Full access**, and Support opens Diagnostics for the client and nothing else. These two are set by TIDE, as are the rows under **Set by TIDE**: Management and the client's page are an Admin's, Diagnostics is Support's (and every super admin's).
+3. To start again, open the **⋮** on **Role Templates** and choose **Reset to defaults**.
+
+A new client starts with the defaults. A super admin sets them in **Settings → Management → Tenants & users → Role defaults**, in the same grid; changing them changes no existing client. Out of the box, Engineers read and change rules, libraries, baselines and threats, Analysts read everything and tune rules, and Sim Admins read everything and run simulations.
 
 ## Set how long a validation lasts
 

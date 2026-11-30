@@ -36,8 +36,8 @@ def page_context(db, client_id: str, params, user=None) -> Dict[str, Any]:
                           "partial": "Known gaps with coverage beside them",
                           "not_effective": "Covered, or partly, only by rules a Rule Monitoring finding stops working"},
         "sort_options": list(backlog.SORTS), "sort_titles": backlog.SORT_TITLES,
-        "can": {"mitre": may("page:mitre_technique"), "sigma": may("page:sigma"), "elastic": may("page:elastic"),
-                "cves": may("page:cve_overview")},
+        "can": {"mitre": may("threats"), "sigma": may("libraries"), "elastic": may("libraries"),
+                "cves": may("coverage")},
         "filter_include": ", ".join(f"#backlog-filters [name='{n}']" for n in _FILTERS),
     }
 

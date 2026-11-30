@@ -25,7 +25,7 @@
                     data-click="heatmap.exportOpen" title="Export a threat report for the chosen actors">
                 {{ icon('download', '15') }}<span>Export report</span>
             </button>
-            {% if not user or user.can_write('page:baselines') %}
+            {% if not user or user.can_write('coverage') %}
             <button name="Create Baseline" type="button" role="menuitem" class="rh-more__item"
                     data-click="heatmap.baselineOpen" title="Make a baseline of the chosen actors' techniques">
                 {{ icon('plus', '15') }}<span>Create baseline</span>

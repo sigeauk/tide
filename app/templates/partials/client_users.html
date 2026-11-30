@@ -1,8 +1,11 @@
 {# Partial: client_users.html
-   Context: client_users (list of user dicts, each with _roles: their roles on THIS client),
-            client (dict), available_users (list), all_roles (list of role dicts),
-            viewer or user (who is looking: only a super admin can change SUPPORT).
-   A user can hold several roles on a client (their permissions are the union).
+   Context: client_users (list of user dicts, each with _roles: their roles on THIS client, and _source:
+            how they sign in, as Settings → Management → Users shows it), client (dict), available_users
+            (list), all_roles (list of role dicts), viewer or user (who is looking: only a super admin can
+            change SUPPORT and SIM ADMIN).
+   Laid out as Settings → Management → Users is (#133): a user can hold several roles on a client (their
+   permissions are the most any gives), shown as words and changed with ⋮ › Edit roles. Roles are TIDE's:
+   Keycloak's Role mapping only gave a single sign-on user their start.
 #}
 {% from "macros/icons.html" import icon %}
 {% from "macros/modal.html" import close_button, empty_state %}
@@ -10,52 +13,36 @@
 {% from "components/window_ui.html" import section_head %}
 {% set who = viewer if viewer is defined and viewer else user %}
 {% set may_support = who is defined and who and who.is_superadmin %}
-{% macro role_boxes(checked_roles, may_support) %}
-{% for r in all_roles %}
-{% set locked = r.name in ('SUPPORT', 'SIM_ADMIN') and not may_support %}
-<label class="role-checkbox client-role-box"
-       title="{{ ('Only a super admin can grant or remove ' ~ (r.name | replace('_', ' ') | title)) if locked else (r.description or r.name) }}">
-    <input type="checkbox" name="roles" value="{{ r.name }}"{% if r.name in checked_roles %} checked{% endif %}{% if locked %} disabled{% endif %}> {{ r.name | replace('_', ' ') | title }}
-</label>
-{% endfor %}
-{% endmacro %}
 
 {{ section_head('Assigned users', 'users', client_users | length, 'Manage users', 'edit-users-modal', 'Assign users and their roles, or remove them') }}
 
 <div class="sys-section__body">
 {% if client_users %}
-{# A table, as a system's techniques are listed (#108): a column per role, its box changing the user's
-   roles on this client at once (the row's PUT, every box in the row). #}
-{% set roles = all_roles if all_roles is defined and all_roles else [] %}
-<div class="sys-table-wrap">
-<table class="rules-table client-users-table">
-    <thead>
-        <tr>
-            <th>User</th>
-            <th>Name</th>
-            <th>Email</th>
-            {% for r in roles %}<th class="client-users-table__role" title="{{ r.description or r.name }}">{{ r.name | replace('_', ' ') | title }}</th>{% endfor %}
-            <th class="client-users-table__more"><span class="sr-only">Actions</span></th>
-        </tr>
-    </thead>
+{# As Settings → Management → Users: each user's roles here as words; ⋮ › Edit roles changes them. #}
+<table class="mapping-table">
+    <thead><tr>
+        <th>Username</th><th>Email</th><th>Source</th><th>Roles</th>
+        <th class="mgmt-users__more"><span class="sr-only">Actions</span></th>
+    </tr></thead>
     <tbody>
     {% for u in client_users %}
-        <tr class="rule-row" hx-put="/api/management/clients/{{ client.id }}/users/{{ u.id }}/role"
-            hx-trigger="change" hx-include="this" hx-target="#client-users-section" hx-swap="innerHTML">
-            <td><span class="rt-title">{{ u.username }}</span>{% if u.is_default %} <span class="badge badge-info badge--xs">Default</span>{% endif %}</td>
-            <td class="rt-sub" title="{{ u.full_name or '' }}">{{ u.full_name or '—' }}</td>
-            <td class="rt-sub" title="{{ u.email or '' }}">{{ u.email or '—' }}</td>
-            {% for r in roles %}
-            {% set locked = r.name in ('SUPPORT', 'SIM_ADMIN') and not may_support %}
-            <td class="client-users-table__role">
-                <input type="checkbox" name="roles" value="{{ r.name }}"{% if r.name in (u._roles or []) %} checked{% endif %}{% if locked %} disabled{% endif %}
-                       aria-label="{{ r.name | replace('_', ' ') | title }}" title="{{ ('Only a super admin can grant or remove ' ~ (r.name | replace('_', ' ') | title)) if locked else (r.name | replace('_', ' ') | title) ~ ' on ' ~ client.name }}">
+        <tr>
+            <td>{{ u.username }}</td>
+            <td>{{ u.email or '-' }}</td>
+            <td>{{ u._source | safe }}</td>
+            <td data-roles="{{ (u._roles or []) | sort | join(',') }}">
+                {%- if u._roles %}{{ u._roles | sort | map('replace', '_', ' ') | map('title') | join(', ') }}{% else %}<span class="text-muted">None</span>{% endif -%}
             </td>
-            {% endfor %}
-            <td class="client-users-table__more">
+            <td class="mgmt-users__more">
                 <div class="rh-more" data-more>
-                    {{ more_button('User actions', title='Remove this user from this client', attrs='name="User Actions"') }}
+                    {{ more_button('User actions', title='Edit their roles here, or remove them from this client', attrs='name="User Actions"') }}
                     <div class="rh-more__menu" role="menu" hidden>
+                        <button name="Edit Roles" type="button" role="menuitem" class="rh-more__item"
+                                hx-get="/api/management/clients/{{ client.id }}/users/{{ u.id }}/roles"
+                                hx-target="#modal-container" hx-swap="innerHTML">
+                            {{ icon('pencil', '15') }}<span>Edit roles</span>
+                        </button>
+                        <div class="rh-more__sep" role="separator"></div>
                         <button name="Remove" type="button" role="menuitem" class="rh-more__item rh-more__item--danger"
                                 hx-delete="/api/management/clients/{{ client.id }}/users/{{ u.id }}"
                                 hx-target="#client-users-section" hx-swap="innerHTML"
@@ -69,7 +56,6 @@
     {% endfor %}
     </tbody>
 </table>
-</div>
 {% else %}
 {% call empty_state('users') %}
     <p>No users assigned to this client yet.</p>
@@ -94,7 +80,7 @@
                 <div class="stack gap-xs">
                     {% for u in client_users %}
                     <div class="u-bg-surface list-row list-row--plain">
-                        <span>{{ u.username }}{% if u.is_default %} <span class="badge badge-info fs-2xs">default</span>{% endif %}</span>
+                        <span>{{ u.username }}</span>
                         <button name="Remove" class="btn btn-ghost btn-sm text-danger btn-xs"
                                 hx-delete="/api/management/clients/{{ client.id }}/users/{{ u.id }}"
                                 hx-target="#client-users-section" hx-swap="innerHTML"
@@ -107,7 +93,8 @@
                 </div>
             </div>
             {% endif %}
-            <!-- Assign user form -->
+            <!-- Assign user form: picking a user ticks the starting role Keycloak's Role mapping gives
+                 them (api.management.assign_user_roles), Analyst otherwise. -->
             {% if available_users is defined and available_users %}
             <hr class="divider-line">
             <form name="Submit Users" hx-post="/api/management/clients/{{ client.id }}/users"
@@ -116,7 +103,9 @@
                   data-request-hides="edit-users-modal">
                 <label class="form-label" for="assign-user-{{ client.id }}">Assign user</label>
                 {% if may_support %}
-                <select id="assign-user-{{ client.id }}" name="user_id" class="form-input" required>
+                <select id="assign-user-{{ client.id }}" name="user_id" class="form-input" required
+                        hx-get="/api/management/clients/{{ client.id }}/assign-roles" hx-trigger="change"
+                        hx-include="this" hx-target="#assign-roles-{{ client.id }}" hx-swap="outerHTML">
                     <option value="" disabled selected>Select a user&hellip;</option>
                     {% for u in available_users %}
                     <option value="{{ u.id }}">{{ u.username }}{% if u.full_name %} &mdash; {{ u.full_name }}{% endif %}{% if u.email %} ({{ u.email }}){% endif %}</option>
@@ -125,11 +114,13 @@
                 {% else %}
                 {# A client admin types the username: users on other clients aren't listed to them. #}
                 <input id="assign-user-{{ client.id }}" type="text" name="username" class="form-input" required
-                       autocomplete="off" placeholder="Their exact username">
+                       autocomplete="off" placeholder="Their exact username"
+                       hx-get="/api/management/clients/{{ client.id }}/assign-roles" hx-trigger="change"
+                       hx-include="this" hx-target="#assign-roles-{{ client.id }}" hx-swap="outerHTML">
                 {% endif %}
                 {% if all_roles is defined and all_roles %}
                 <span class="form-label">Roles on this client</span>
-                <div class="client-roles">{{ role_boxes(["ANALYST"], may_support) }}</div>
+                {% with checked=["ANALYST"] %}{% include "partials/client_assign_roles.html" %}{% endwith %}
                 {% endif %}
                 <button name="Assign User" type="submit" class="btn btn-primary btn-sm">{{ icon('plus', '14') }} Assign user</button>
             </form>

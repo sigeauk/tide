@@ -36,7 +36,7 @@ class Dataset:
     key: str            # the source's name in a scenario's logs (logs/<key>.ndjson.gz)
     stem: str           # its file's name in the BOTS v1 dataset (botsv1.<stem>.json.gz)
     sourcetype: str     # the Splunk sourcetype
-    ds: str             # data stream dataset: events go to logs-<ds>-<namespace>
+    ds: str             # data stream dataset: events go to <prefix>-<ds>-<namespace> (replay.stream)
     module: str         # event.module
     group: str          # windows | network | web | firewall | vuln
     aliases: tuple = ()

@@ -10,7 +10,7 @@
     </thead>
     <tbody>
     {% for s in sims %}
-        <tr name="Open Simulation" class="sim-table__row" hx-get="/api/simulations/{{ s.id }}" hx-target="#sim-detail" hx-swap="innerHTML"
+        <tr name="Open Simulation" class="rule-row" hx-get="/api/simulations/{{ s.id }}" hx-target="#sim-detail" hx-swap="innerHTML"
             title="Open this simulation">
             <td>{% for sid in s.scenarios %}{{ names.get(sid, sid) }}{% if not loop.last %}, {% endif %}{% endfor %}</td>
             <td>{{ s.noise | capitalize }}</td>

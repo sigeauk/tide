@@ -17,6 +17,8 @@ from app.services import errors
 
 import logging
 
+from app.log import user_label
+
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/auth", tags=["auth"])
@@ -198,7 +200,7 @@ async def local_login(
                 max_age=86400,
             )
     except Exception as e:
-        logger.warning(f"Could not resolve default client for user {user.id}: {e}")
+        logger.warning(f"Could not resolve default client for user {user_label(user.id)}: {e}")
 
     # Clear Keycloak cookies to prevent stale SSO tokens from shadowing local sessions.
     response.delete_cookie(

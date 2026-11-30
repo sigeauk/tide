@@ -5,6 +5,11 @@
   preview is this same partial.
 #}
 {% from "macros/icons.html" import icon %}
+{# How many of a Connected Services or Built-in data section's cards a section set to Fit leaves out of
+   its height: hidden until it leaves some out (app.js, "Dashboard layout"). #}
+{% macro more_line() -%}
+<p class="home-card__more text-muted" data-more-base="0" data-more-only hidden>And <span data-more-n>0</span> more.</p>
+{%- endmacro %}
 {% set metric_keys = card.metrics %}
 {% set metric_link = view.link %}
 {% set src = card.source %}
@@ -107,6 +112,7 @@
         <span class="integration-card-status status-{{ 'active' if logging_on else 'inactive' }}">{{ 'Enabled' if logging_on else 'Disabled' }}</span>
     </div>
     {% endif %}
+    {{ more_line() }}
 {% elif src == 'repositories' %}
     {# Built-in data: present or not; what it is (version, date, where from) on hover. #}
     {% for item in view['items'] if item.key in metric_keys %}
@@ -116,4 +122,5 @@
         <div class="metric-tip" role="tooltip">{{ item.tip }}</div>
     </div>
     {% endfor %}
+    {{ more_line() }}
 {% endif %}

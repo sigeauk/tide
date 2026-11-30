@@ -15,6 +15,8 @@ from app.models.inventory import (
     # backward compat aliases
     Playbook, PlaybookCreate, PlaybookStep, StepDetection, StepTechnique,
 )
+from app.log import siem_label, client_label, system_label
+
 logger = logging.getLogger(__name__)
 # A rule id (Kibana saved-object id) rather than a name, in an older mapping's rule_ref.
 _UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
@@ -114,7 +116,7 @@ def system_wazuh_figures(system_id: str, client_id: str = None) -> Optional[Dict
         with _get_conn() as conn:
             return wazuh_assets.system_figures(conn, system_id)
     except Exception:
-        logger.warning("Could not work out the Wazuh figures of system %s", system_id, exc_info=True)
+        logger.warning("Could not work out the Wazuh figures of system %s", system_label(system_id, client_id), exc_info=True)
         return None
 
 
@@ -125,7 +127,8 @@ def system_wazuh_figures_at(system_id: str, at, client_id: str = None) -> Dict:
         with _get_conn() as conn:
             return wazuh_assets.system_figures_at(conn, system_id, at)
     except Exception:
-        logger.warning("Could not work out the earlier Wazuh figures of system %s", system_id, exc_info=True)
+        logger.warning("Could not work out the earlier Wazuh figures of system %s", system_label(system_id, client_id),
+                       exc_info=True)
         return {}
 
 
@@ -138,7 +141,8 @@ def system_wazuh_report(system_id: str, client_id: str = None) -> Tuple[Optional
             vulns = wazuh_assets.system_vulnerability_report(conn, system_id)
             return vulns, (wazuh_assets.system_hardening(conn, system_id, shown=5) if vulns else [])
     except Exception:
-        logger.warning("Could not work out the Wazuh report sections of system %s", system_id, exc_info=True)
+        logger.warning("Could not work out the Wazuh report sections of system %s", system_label(system_id, client_id),
+                       exc_info=True)
         return None, []
 
 
@@ -576,7 +580,7 @@ def _move_system_single_db(system_id, source_client_id, target_client_id, check)
         moved_baselines = check["baselines"]
 
     logger.info(
-        f"System {system_id} moved from {source_client_id} to {target_client_id} "
+        f"System {system_label(system_id)} moved from {client_label(source_client_id)} to {client_label(target_client_id)} "
         f"(coverage_reset={coverage_reset}, baselines_moved={len(moved_baselines)})"
     )
     return {
@@ -670,8 +674,8 @@ def _move_system_multi_db(system_id, source_client_id, target_client_id, check):
         tgt.close()
 
     logger.info(
-        f"System {system_id} moved cross-DB from {source_client_id} to "
-        f"{target_client_id} (siem_reset={not siem_compatible}, "
+        f"System {system_label(system_id, target_client_id)} moved cross-DB from {client_label(source_client_id)} to "
+        f"{client_label(target_client_id)} (siem_reset={not siem_compatible}, "
         f"baselines_moved={len(moved_baselines)})"
     )
     return {
@@ -4524,7 +4528,7 @@ def _destination_name(siem_id: Optional[str], space: Optional[str], client_id: O
             if d.get("id") == siem_id and (d.get("space") or "default") == (space or "default"):
                 return d.get("name") or d.get("label") or space
     except Exception:
-        logger.warning("Destination name unavailable for %s/%s", siem_id, space, exc_info=True)
+        logger.warning("Destination name unavailable for %s/%s", siem_label(siem_id), space, exc_info=True)
     return space
 
 
@@ -5032,8 +5036,8 @@ def clone_baseline_cross_tenant(
             src.__exit__(None, None, None)
 
     logger.info(
-        f"Baseline cloned from client {source_client_id} to "
-        f"{target_client_id} as '{result['name']}' (new id={result['id']})"
+        f"Baseline cloned from client {client_label(source_client_id)} to "
+        f"{client_label(target_client_id)} as '{result['name']}' (new id={result['id']})"
     )
     return result
 

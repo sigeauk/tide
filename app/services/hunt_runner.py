@@ -18,6 +18,8 @@ import re
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
+from app.log import siem_label
+
 logger = logging.getLogger(__name__)
 
 # (value, label): how far back a run looks. "" runs the query over whatever time it says itself.
@@ -142,7 +144,7 @@ def run(siem: Dict[str, Any], query: str, kind: str, lookback: str = "", index: 
                                            f"/{clean_index(index)}/_eql/search?allow_no_indices=true", body,
                                            timeout=120)
     except Exception as exc:
-        logger.warning("Hunting query run on SIEM %s failed: %s", siem.get("id"), exc)
+        logger.warning("Hunting query run on SIEM %s failed: %s", siem_label(siem), exc)
         out["error"] = f"The SIEM did not answer: {exc}"
         return out
     out["ms"] = int((time.monotonic() - started) * 1000)
@@ -242,7 +244,7 @@ def save_search(siem: Dict[str, Any], space: str, saved_id: str, title: str, des
         out["replaced"] = session.get(url, timeout=30).status_code == 200
         resp = session.post(url, params={"overwrite": "true"}, json={"attributes": attributes}, timeout=60)
     except Exception as exc:
-        logger.warning("Saving hunting query %s to SIEM %s failed: %s", saved_id, siem.get("id"), exc)
+        logger.warning("Saving hunting query %s to SIEM %s failed: %s", saved_id, siem_label(siem), exc)
         out["error"] = f"Kibana did not answer: {exc}"
         return out
     if resp.status_code not in (200, 201):

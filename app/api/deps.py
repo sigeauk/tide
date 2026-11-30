@@ -315,7 +315,7 @@ async def get_active_client(
         )
 
     # Validate access:
-    # - Superadmin (Keycloak `superadmin` group) bypasses everything.
+    # - A super admin (Platform Admin, granted in TIDE) bypasses everything.
     # - Otherwise the user must be a member of the resolved client. Per-tenant
     #   ADMIN no longer implies access to other tenants.
     if user and not user.is_superadmin:

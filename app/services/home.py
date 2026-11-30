@@ -14,18 +14,23 @@ Each list comes from the code its own page uses, so Home and that page always ag
   days (``past_figures.validation_flow``).
 - **GitLab issues:** the open issues TIDE raised for the client's rules, newest first.
 
-Each shows its first ``SHOWN`` and links to where the rest are. A list is worked out only for someone
-who can open its page, and one that can't be worked out says so without stopping the others.
+Each loads its first ``MOST`` rows (``more`` counts the rest), shows the first ``SHOWN`` of them (on a
+dashboard, as many as its card's Items shown, or as fit its height), and links to where the rest are.
+A list is worked out only for someone who can open its page, and one that can't be worked out says so
+without stopping the others.
 """
 import logging
 from datetime import date, datetime, timedelta
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlencode
 
+from app.log import client_label
+
 logger = logging.getLogger(__name__)
 
 DAYS = 7
-SHOWN = 5
+SHOWN = 3      # rows a list shows on Home, and on a dashboard when its card has no Items shown of its own
+MOST = 50      # rows a list loads: the most Items shown can be, and what a card set to Fit has to fill its height
 REVIEW_AHEAD = 14
 LAPSING = ("expired", "amber")
 FAILED = "Could not work out this list: reload the page in a moment."
@@ -60,8 +65,8 @@ def monitoring_list(data: Dict[str, Any], moved: Optional[Dict[str, Any]], now: 
         "severities": [(s, m[k]) for s, k in (("error", "errors"), ("warning", "warnings"), ("info", "info")) if m[k]],
         "flow": past_figures.flow_lines(moved, DAYS)["rules"] if moved else None,
         "rows": [{"title": g["label"], "severity": g["severity"], "facts": _facts(g, now),
-                   "url": "/rule-monitoring?" + urlencode({"issue": g["key"]})} for g in kinds[:SHOWN]],
-        "more": max(0, len(kinds) - SHOWN),
+                   "url": "/rule-monitoring?" + urlencode({"issue": g["key"]})} for g in kinds[:MOST]],
+        "more": max(0, len(kinds) - MOST),
         "url": "/rule-monitoring",
     }
 
@@ -85,8 +90,8 @@ def tuning_list(rows: List[Dict[str, Any]], now: datetime) -> Dict[str, Any]:
               "reasons": [x["title"] + (f": {x['cause']}" if x["issue"] == "marked_for_tuning" and x["cause"] else "")
                           for x in r["reasons"]],
               "new": bool(r["since"] and r["since"] >= now - timedelta(days=DAYS)), "url": _rule_url(*r["key"])}
-             for r in rows[:SHOWN]]
-    return {"count": len(rows), "rows": items, "more": max(0, len(rows) - SHOWN), "url": "/rule-tuning"}
+             for r in rows[:MOST]]
+    return {"count": len(rows), "rows": items, "more": max(0, len(rows) - MOST), "url": "/rule-tuning"}
 
 
 def tuning(db, client_id: str, now: datetime) -> Dict[str, Any]:
@@ -115,8 +120,8 @@ def review_list(conn, today: date, client_filter: Tuple[str, list] = ("", [])) -
               "reason": reason, "review_by": by, "due": by <= today,
               "url": f"/api/systems/{sid}/steps/{step_id}"}
              for sid, sname, step_id, title, kind, reason, by in rows]
-    return {"count": len(items), "due": sum(i["due"] for i in items), "rows": items[:SHOWN],
-            "more": max(0, len(items) - SHOWN), "url": "/systems"}
+    return {"count": len(items), "due": sum(i["due"] for i in items), "rows": items[:MOST],
+            "more": max(0, len(items) - MOST), "url": "/systems"}
 
 
 def reviews(db, client_id: str, now: datetime) -> Dict[str, Any]:
@@ -134,11 +139,11 @@ def validation_list(rules: List[Any], names: Dict[Tuple[str, str], str], flow: O
                      key=lambda r: (r.validation_status != "expired", r.validation_date or datetime.min, (r.name or "").lower()))
     items = [{"name": r.name or r.rule_id, "status": r.validation_status, "checked": r.validation_date,
               "destination": names.get((r.siem_id, r.space or "default"), r.space),
-              "url": _rule_url(r.rule_id, r.siem_id, r.space)} for r in lapsing[:SHOWN]]
+              "url": _rule_url(r.rule_id, r.siem_id, r.space)} for r in lapsing[:MOST]]
     query = urlencode([("enabled", "true"), ("validation", "expired"), ("validation", "amber"), ("sort_validated", "asc")])
     return {"count": len(lapsing), "expired": sum(r.validation_status == "expired" for r in lapsing),
             "soon": sum(r.validation_status == "amber" for r in lapsing), "flow": flow,
-            "rows": items, "more": max(0, len(lapsing) - SHOWN), "url": f"/rules?{query}"}
+            "rows": items, "more": max(0, len(lapsing) - MOST), "url": f"/rules?{query}"}
 
 
 def validations(db, client_id: str, now: datetime) -> Dict[str, Any]:
@@ -150,7 +155,7 @@ def validations(db, client_id: str, now: datetime) -> Dict[str, Any]:
     try:
         flow = past_figures.validation_flow(db, client_id, rules, DAYS, now=now)
     except Exception:
-        logger.exception("Home: could not work out validations in %d days for client %s", DAYS, client_id)
+        logger.exception("Home: could not work out validations in %d days for client %s", DAYS, client_label(client_id))
         flow = None
     return validation_list(rules, names, flow)
 
@@ -163,7 +168,7 @@ def issue_list(issues: List[Dict[str, Any]], rule_names: Dict[Tuple[str, str, st
     from app.services.rule_issues import KNOWN
     opened = [i for i in issues if i.get("state") == "opened"]
     items = []
-    for i in opened[:SHOWN]:
+    for i in opened[:MOST]:
         rules = [k for k in i["rules"] if k in rule_names]
         about = (rule_names[rules[0]] + (f" and {len(rules) - 1} more" if len(rules) > 1 else "")) if rules else ""
         if not about and i["causes"]:
@@ -171,7 +176,7 @@ def issue_list(issues: List[Dict[str, Any]], rule_names: Dict[Tuple[str, str, st
         items.append({**i, "about": about, "for_rule": bool(rules),
                       "rule_url": _rule_url(*rules[0]) if len(rules) == 1 else ""})
     projects = {i["web_url"].rsplit("/", 1)[0] for i in opened if i.get("web_url")}
-    return {"count": len(opened), "rows": items, "more": max(0, len(opened) - SHOWN),
+    return {"count": len(opened), "rows": items, "more": max(0, len(opened) - MOST),
             "url": projects.pop() if len(projects) == 1 else ""}
 
 
@@ -196,12 +201,35 @@ def issues(db, client_id: str, now: datetime) -> Dict[str, Any]:
 
 # (key, the page whose permission shows it, what works it out), in the page's order.
 LISTS: Tuple[Tuple[str, str, Callable], ...] = (
-    ("monitoring", "page:rules", monitoring),
-    ("tuning", "page:rule_tuning", tuning),
-    ("reviews", "page:systems", reviews),
-    ("validations", "page:rules", validations),
-    ("issues", "page:rules", issues),
+    ("monitoring", "rules", monitoring),
+    ("tuning", "tuning", tuning),
+    ("reviews", "coverage", reviews),
+    ("validations", "rules", validations),
+    ("issues", "rules", issues),
 )
+# Each list's title and icon, as Home heads it and as a dashboard does when the list is put on one.
+TITLES: Dict[str, Tuple[str, str]] = {
+    "monitoring": ("Rule Monitoring", "triangle-alert"),
+    "tuning": ("Rules to tune", "sliders-horizontal"),
+    "reviews": ("Known gaps to review", "calendar"),
+    "validations": ("Validations lapsing", "circle-check"),
+    "issues": ("GitLab issues", "gitlab"),
+}
+DENIED = {"denied": True}       # a list on a dashboard for someone whose role can't open its page
+
+
+def one(db, client_id: str, user, key: str, now: Optional[datetime] = None) -> Optional[Dict[str, Any]]:
+    """One list for this user on ``client_id``: what its builder works out, ``{"failed": FAILED}`` when
+    it can't be worked out, or None when their role can't open its page (Home leaves it out; a
+    dashboard says so, ``DENIED``)."""
+    resource, build = next((r, b) for k, r, b in LISTS if k == key)
+    if user is not None and not user.can_read(resource):
+        return None
+    try:
+        return build(db, client_id, now or datetime.now())
+    except Exception:
+        logger.exception("Home: could not work out %s for client %s", key, client_label(client_id))
+        return {"failed": FAILED}
 
 
 def page_context(db, client_id: Optional[str], user, now: Optional[datetime] = None) -> Dict[str, Any]:
@@ -209,14 +237,9 @@ def page_context(db, client_id: Optional[str], user, now: Optional[datetime] = N
     ``{"failed": FAILED}``. None of them without a client."""
     now = now or datetime.now()
     lists: Dict[str, Any] = {}
-    if not client_id:
-        return {"lists": lists, "days": DAYS, "review_ahead": REVIEW_AHEAD}
-    for key, resource, build in LISTS:
-        if user is not None and not user.can_read(resource):
-            continue
-        try:
-            lists[key] = build(db, client_id, now)
-        except Exception:
-            logger.exception("Home: could not work out %s for client %s", key, client_id)
-            lists[key] = {"failed": FAILED}
-    return {"lists": lists, "days": DAYS, "review_ahead": REVIEW_AHEAD}
+    if client_id:
+        for key, _resource, _build in LISTS:
+            found = one(db, client_id, user, key, now)
+            if found is not None:
+                lists[key] = found
+    return {"lists": lists, "titles": TITLES, "days": DAYS, "review_ahead": REVIEW_AHEAD, "list_shown": SHOWN}

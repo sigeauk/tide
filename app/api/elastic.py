@@ -99,7 +99,7 @@ def rule_detail(request: Request, rule_id: str, user: CurrentUser, db: DbDep, cl
             "status_labels": dict(er.STATUSES),
             "covered_ttps": covered_ttps,
             "ttp_rule_counts": ttp_rule_counts,
-            "can_deploy": rule["status"] != "deprecated" and (not user or user.can_write("page:elastic")),
+            "can_deploy": rule["status"] != "deprecated" and (not user or user.can_write("libraries")),
         },
     )
 

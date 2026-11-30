@@ -20,11 +20,15 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from app.scoring import FOUND, MISSING, UNKNOWN
+
+from app.log import siem_label
+from app.services import many_rows
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +44,18 @@ OK, NO_INDICES = "ok", "no_indices"
 # Compact per-field record: [type, aggregatable, searchable, type_conflict]
 Fields = Dict[str, List[Any]]
 Fetcher = Callable[[str], Tuple[str, Any]]   # pattern -> ("ok", Fields) | ("no_indices", {}) | ("error", message)
+# patterns -> whether each matches an index now: True, False, or None when the SIEM couldn't say
+Exists = Callable[[List[str]], List[Optional[bool]]]
+
+# The minute means a sync asks again about every pattern that matched no index, and a SIEM's rules can name
+# dozens (Elastic's rules search integrations most installs don't have). Asked a ``_field_caps`` request
+# each, that was dozens of requests at every sync to hear "still nothing". ``ensure`` now asks ``exists``
+# about all of them in one request, and only a pattern that matches now (or that it couldn't tell about)
+# gets its field caps. Field caps is still what first says a pattern matches nothing, and it is asked
+# again of each once in ``TTL_S`` and after a restart (``_said_nothing``, kept in memory): a search and
+# field caps could, in some corner, disagree on what a pattern matches, and field caps is the one that counts.
+_said_nothing: Dict[Tuple[str, str], datetime] = {}    # (siem_id, pattern) -> when field caps last found no index
+_said_nothing_lock = threading.Lock()
 
 
 class Entry:
@@ -74,20 +90,25 @@ class MappingCatalogue:
                 continue                                   # corrupt row: treat as never fetched
             self._entries[pattern] = Entry(status, fields, fetched_at, last_error or "")
 
-    def _store(self, pattern: str, status: str, fields: Fields, now: datetime) -> None:
-        if not self.db:
+    STORED_AT_ONCE = 25         # patterns a statement: a pattern's field list can run to hundreds of KB
+
+    def _store(self, fetched: List[Tuple[str, str, Fields]], now: datetime) -> None:
+        """Keep what was fetched of each pattern, ``(pattern, status, fields)``, in a few statements for all
+        of them (many_rows): a statement each was a write to disk each."""
+        if not self.db or not fetched:
             return
-        body = json.dumps(fields, separators=(",", ":"), sort_keys=True)
+        rows = []
+        for pattern, status, fields in fetched:
+            body = json.dumps(fields, separators=(",", ":"), sort_keys=True)
+            rows.append([self.siem_id, pattern, status, body, len(fields), hashlib.sha1(body.encode(), usedforsecurity=False).hexdigest(), now])  # nosemgrep: python.lang.security.insecure-hash-algorithms.insecure-hash-algorithm-sha1 # a change fingerprint, not for security
         with self.db.get_shared_connection() as conn:
-            conn.execute(
-                "INSERT INTO siem_field_catalogue "
-                "(siem_id, pattern, status, fields_json, field_count, fingerprint, fetched_at, last_error) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, NULL) "
-                "ON CONFLICT (siem_id, pattern) DO UPDATE SET status = EXCLUDED.status, "
-                "fields_json = EXCLUDED.fields_json, field_count = EXCLUDED.field_count, "
-                "fingerprint = EXCLUDED.fingerprint, fetched_at = EXCLUDED.fetched_at, last_error = NULL",
-                [self.siem_id, pattern, status, body, len(fields), hashlib.sha1(body.encode(), usedforsecurity=False).hexdigest(), now],  # nosemgrep: python.lang.security.insecure-hash-algorithms.insecure-hash-algorithm-sha1 # a change fingerprint, not for security
-            )
+            many_rows.insert(
+                conn, "INSERT INTO siem_field_catalogue "
+                      "(siem_id, pattern, status, fields_json, field_count, fingerprint, fetched_at, last_error)",
+                rows, group="(?, ?, ?, ?, ?, ?, ?, NULL)", at_most=self.STORED_AT_ONCE,
+                tail="ON CONFLICT (siem_id, pattern) DO UPDATE SET status = EXCLUDED.status, "
+                     "fields_json = EXCLUDED.fields_json, field_count = EXCLUDED.field_count, "
+                     "fingerprint = EXCLUDED.fingerprint, fetched_at = EXCLUDED.fetched_at, last_error = NULL")
 
     def _record_error(self, pattern: str, message: str) -> None:
         if not self.db or pattern not in self._entries:
@@ -106,33 +127,71 @@ class MappingCatalogue:
         ttl = min(self.ttl_s, NO_INDICES_TTL_S) if entry.status == NO_INDICES else self.ttl_s
         return now - entry.fetched_at < timedelta(seconds=ttl)
 
-    def ensure(self, patterns: Iterable[str], fetch: Fetcher, force: bool = False, workers: int = 20) -> Dict[str, int]:
-        """Make sure every pattern has a usable entry, fetching only what is new, stale or forced."""
+    def ensure(self, patterns: Iterable[str], fetch: Fetcher, force: bool = False, workers: int = 20,
+               exists: Optional[Exists] = None) -> Dict[str, int]:
+        """Make sure every pattern has a usable entry, fetching only what is new, stale or forced.
+
+        ``{"patterns", "cached", "refreshed", "failed", "absent"}``: ``refreshed`` were asked for their
+        fields, ``absent`` were known to match no index and still don't (``exists``, one request for all
+        of them; without it, and when forced, each is asked for its fields as any other)."""
         wanted = sorted({p for p in patterns if p})
         self._load([p for p in wanted if p not in self._entries])
         now = datetime.now()
         todo = [p for p in wanted if force or not self._is_fresh(p, now)]
-        stats = {"patterns": len(wanted), "cached": len(wanted) - len(todo), "refreshed": 0, "failed": 0}
+        stats = {"patterns": len(wanted), "cached": len(wanted) - len(todo), "refreshed": 0, "failed": 0, "absent": 0}
         if not todo:
             return stats
 
-        with ThreadPoolExecutor(max_workers=min(workers, len(todo))) as pool:
-            results = list(pool.map(lambda p: (p, *self._safe_fetch(fetch, p)), todo))
+        absent = self._still_absent(todo, exists, now) if exists is not None and not force else []
+        if absent:
+            self._store([(p, NO_INDICES, {}) for p in absent], now)       # kept as field caps finding nothing was
+            for pattern in absent:
+                self._entries[pattern] = Entry(NO_INDICES, {}, now)
+            stats["absent"] = len(absent)
+            todo = [p for p in todo if p not in set(absent)]
+        results = []
+        if todo:
+            with ThreadPoolExecutor(max_workers=min(workers, len(todo))) as pool:
+                results = list(pool.map(lambda p: (p, *self._safe_fetch(fetch, p)), todo))
+        self._store([r for r in results if r[1] != "error"], now)
         for pattern, status, payload in results:
             if status == "error":
                 stats["failed"] += 1
                 self._record_error(pattern, str(payload))
                 logger.warning("Mapping catalogue: could not fetch %r for SIEM %s: %s; keeping %s",
-                               pattern, self.siem_id, payload,
+                               pattern, siem_label(self.siem_id), payload,
                                "the previous entry" if pattern in self._entries else "no entry (fields unknown)")
                 continue
+            with _said_nothing_lock:
+                if status == NO_INDICES:
+                    _said_nothing[(self.siem_id, pattern)] = now
+                else:
+                    _said_nothing.pop((self.siem_id, pattern), None)
             previous = self._entries.get(pattern)
-            self._store(pattern, status, payload, now)
             self._entries[pattern] = Entry(status, payload, now)
             stats["refreshed"] += 1
             if previous and previous.status == OK:
                 self._log_changes(pattern, previous.fields, payload)
         return stats
+
+    def _still_absent(self, todo: List[str], exists: Exists, now: datetime) -> List[str]:
+        """Those of ``todo`` that matched no index when field caps was last asked (within ``ttl_s``, in this
+        process) and that ``exists`` says match none now. One it couldn't tell about, or that raises, is
+        left to field caps, as before."""
+        with _said_nothing_lock:
+            known = [p for p in todo
+                     if (entry := self._entries.get(p)) is not None and entry.status == NO_INDICES
+                     and (said := _said_nothing.get((self.siem_id, p))) is not None
+                     and now - said < timedelta(seconds=self.ttl_s)]
+        if not known:
+            return []
+        try:
+            answers = list(exists(known))
+        except Exception as exc:   # noqa: BLE001 - the sync goes on: each is asked for its fields instead
+            logger.warning("Mapping catalogue: could not ask SIEM %s which of %d index patterns match an index now: %s",
+                           siem_label(self.siem_id), len(known), exc)
+            return []
+        return [p for p, there in zip(known, answers) if there is False]
 
     @staticmethod
     def _safe_fetch(fetch: Fetcher, pattern: str) -> Tuple[str, Any]:
@@ -146,7 +205,7 @@ class MappingCatalogue:
         retyped = [f for f in set(before) & set(after) if before[f][0] != after[f][0]]
         if added or removed or retyped:
             logger.info("Mapping catalogue: %r on SIEM %s changed: +%d fields, -%d fields, %d type changes",
-                        pattern, self.siem_id, len(added), len(removed), len(retyped))
+                        pattern, siem_label(self.siem_id), len(added), len(removed), len(retyped))
 
     # ── answers ──────────────────────────────────────────────────────────
     def entry(self, pattern: str) -> Optional[Entry]:

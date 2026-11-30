@@ -113,7 +113,9 @@ D565 = Code("D565", None, "The bundled reference database (MITRE ATT&CK, NIST 80
             "Restart TIDE. If it happens again, recreate its container (docker compose up -d --force-recreate "
             "tide-app), which puts the file back from the image.")
 D566 = Code("D566", 503, "A database ran out of memory.",
-            "Give TIDE's container more memory, or do the work for fewer clients or rules at a time, then try "
+            "Open Settings → Diagnostics → Memory. If the host has memory free, raise TIDE_DUCKDB_MEMORY_LIMIT in "
+            ".env, leaving room for every open database, and recreate the container (docker compose up -d). "
+            "Otherwise give the host more memory, or do the work for fewer clients or rules at a time, then try "
             "again.")
 
 # ── S: SIEMs ────────────────────────────────────────────────────────────

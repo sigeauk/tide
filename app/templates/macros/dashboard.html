@@ -1,21 +1,54 @@
 {#
-  Dashboard layout editor controls (pages/core/dashboard.html, partials/dashboard_card.html).
-  app.js moves cards (drag the handle, the arrows, or the arrow keys on the handle), changes their
-  width, removes them, and on Save posts the whole layout to /api/dashboard/layout.
+  Dashboard layout editor controls (pages/core/dashboard.html, partials/dashboard_card.html). In the
+  editor a card looks as it will when saved, with these over it: ``card_tools`` at its top right (move,
+  its options where it has any, remove) and ``resize_handle`` at its bottom right corner. app.js
+  ("Dashboard editor") moves a card (drag the handle, or the arrow keys on it), resizes it (drag the
+  corner, or the arrow keys on it) and on Save posts the whole layout.
 #}
 {% from "macros/icons.html" import icon %}
 
-{% macro card_tools(label, w) -%}
-{% set WIDTH_LABELS = {3: '¼', 4: '⅓', 6: '½', 8: '⅔', 9: '¾', 12: 'Full'} %}
+{% macro card_tools(label, options=false, what=none) -%}
 <div class="dash-tools" data-dash-tools>
     <button type="button" class="rm-drag dash-tools__drag" data-dash-drag draggable="true"
             title="Move {{ label }}: drag it, or use the arrow keys" aria-label="Move {{ label }} (arrow keys move it earlier or later)">{{ icon('move', '14') }}</button>
-    <button type="button" class="rm-move__btn" data-dash-step="-1" title="Move earlier" aria-label="Move {{ label }} earlier">{{ icon('arrow-left', '13') }}</button>
-    <button type="button" class="rm-move__btn" data-dash-step="1" title="Move later" aria-label="Move {{ label }} later">{{ icon('arrow-right', '13') }}</button>
-    <span class="dash-tools__sep" aria-hidden="true"></span>
-    <button type="button" class="rm-move__btn" data-dash-width="-1" title="Narrower" aria-label="Make {{ label }} narrower">{{ icon('minus-circle', '13') }}</button>
-    <span class="dash-tools__width" data-dash-width-label title="Width">{{ WIDTH_LABELS.get(w, w) }}</span>
-    <button type="button" class="rm-move__btn" data-dash-width="1" title="Wider" aria-label="Make {{ label }} wider">{{ icon('plus-circle', '13') }}</button>
+    {% if options %}
+    <button name="Section Options" type="button" class="rm-move__btn" data-dash-options aria-expanded="false"
+            title="{{ 'Choose ' ~ what if what else 'Choose what ' ~ label ~ ' shows: its name, cards and filters' }}" aria-label="Options for {{ label }}">{{ icon('settings', '13') }}</button>
+    {% endif %}
     <button type="button" class="rm-x" data-dash-remove title="Remove {{ label }}" aria-label="Remove {{ label }}">{{ icon('x', '13') }}</button>
 </div>
+{%- endmacro %}
+
+{# A card that lists things (one of Home's lists, Connected Services, Built-in data): what it does with a
+   height it is given. Scroll scrolls inside it; Fit shows what fits and counts the rest (app.js,
+   "Dashboard layout": dashLayout). Saved as the card's ``fit``. One of Home's lists also has Items
+   shown (``shown``, 1 to ``most``), how many rows it shows when it scrolls, however tall the card is:
+   saved as the card's ``shown``, and hidden while it Fits. #}
+{% macro layout_choice(card, shown=none, most=none) -%}
+<fieldset class="dash-settings__group">
+    <legend>Layout</legend>
+    <div class="dash-settings__fields">
+        <label class="dash-field">In its height
+            <select class="form-input form-select" data-dash-layout>
+                <option value="scroll"{% if not card.fit %} selected{% endif %}>Scroll</option>
+                <option value="fit"{% if card.fit %} selected{% endif %}>Fit</option>
+            </select>
+            <span class="form-hint">Once the card has a height: Scroll scrolls inside it; Fit shows what fits and counts the rest.</span>
+        </label>
+        {% if shown %}
+        <label class="dash-field" data-dash-items-field{% if card.fit %} hidden{% endif %}>Items shown
+            <input type="number" class="form-input" min="1" max="{{ most }}" step="1" value="{{ shown }}" data-dash-items>
+            <span class="form-hint">How many Scroll shows, however tall the card is, counting the rest.</span>
+        </label>
+        {% endif %}
+    </div>
+</fieldset>
+{%- endmacro %}
+
+{# The corner that sizes a card: across, in twelfths of the page; down, a height of its own (a card
+   is otherwise as tall as what it shows). ``tall``: whether it can be given a height (a title can't). #}
+{% macro resize_handle(label, tall=true) -%}
+<button type="button" class="dash-resize" data-dash-resize{% if not tall %} data-dash-resize-wide{% endif %}
+        title="Resize {{ label }}: drag this corner{{ ', or double-click it for its own height' if tall }}"
+        aria-label="Resize {{ label }}: arrow keys left and right change its width{{ ', up and down its height, and Delete gives it its own height' if tall }}">{{ icon('move-diagonal-2', '12') }}<span class="dash-resize__size" data-dash-size aria-hidden="true"></span></button>
 {%- endmacro %}

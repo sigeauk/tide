@@ -1483,35 +1483,165 @@ console.debug('TIDE app.js loading...');
         e.target.focus({ preventScroll: true });
     }, true);
 
-    // ── Dashboard editor (pages/core/dashboard.html?edit=1) ──
-    // Each [data-dash-card] in the editing grid moves by its handle (drag it, or the arrow keys on
-    // it) or its ← → buttons, gets narrower or wider in twelfths of the page, and is removed with ×.
-    // Add copies a <template data-dash-template>; a section can be added any number of times. A
-    // section's preview follows its cards and filters as they change. Save posts the name and the
-    // whole layout as JSON (the server checks it). Leaving with unsaved changes asks first.
-    var DASH_WIDTHS = [3, 4, 6, 8, 9, 12];
-    var DASH_WIDTH_LABELS = { 3: '¼', 4: '⅓', 6: '½', 8: '⅔', 9: '¾', 12: 'Full' };
-    var dashDirty = false, dashDragging = null;
-    function dashGrid() { return document.querySelector('[data-dash-grid].is-editing'); }
-    function dashCards(grid) { return Array.prototype.slice.call(grid.querySelectorAll(':scope > [data-dash-card]')); }
-    function dashRefresh() {
-        var grid = dashGrid();
-        if (!grid) return;
-        var cards = dashCards(grid);
-        cards.forEach(function(c, i) {
-            var w = +c.getAttribute('data-w');
-            c.querySelector('[data-dash-step="-1"]').disabled = i === 0;
-            c.querySelector('[data-dash-step="1"]').disabled = i === cards.length - 1;
-            c.querySelector('[data-dash-width="-1"]').disabled = w <= DASH_WIDTHS[0];
-            c.querySelector('[data-dash-width="1"]').disabled = w >= DASH_WIDTHS[DASH_WIDTHS.length - 1];
-            c.querySelector('[data-dash-width-label]').textContent = DASH_WIDTH_LABELS[w] || w;
+    // ── Dashboard layout: the cards pack (pages/core/dashboard.html, the page and its editor) ──
+    // The cards keep their order, across then down, and each goes in the first space it fits: a short
+    // card beside a tall one leaves room under it for the next, where plain rows would leave a hole.
+    // The grid's rows are fine tracks (--dash-track), and a card spans as many as its height and the
+    // gap under it take: --dash-span, worked out here from the height the card has (its own, or the
+    // one it was given) and again whenever that changes: a list folded away, a section's tiles
+    // wrapping on a narrower window, a card resized or added in the editor. Until this has run, and
+    // in a browser with no ResizeObserver, the grid lays the cards out in plain rows.
+    var dashPackGrid = null, dashPackSizes = null, dashPackCards = null;
+    // A card that lists things (data-layout: one of Home's lists, Connected Services, Built-in data) set
+    // to Fit shows, in a height of its own, as many of its items as fit with the line that counts the
+    // rest, none if not even one does; with no height, all of them. Set to Scroll it shows its first
+    // data-shown (one of Home's lists' Items shown), whatever its height, or with none all of them.
+    // Run again whenever the card changes size or is drawn again.
+    function dashItems(card) {
+        return Array.prototype.slice.call(card.querySelectorAll('[data-dash-preview] .rm-items > .rm-item, [data-dash-preview] > .integration-card'));
+    }
+    function dashShowItems(card, items, n) {
+        var left = 0;
+        items.forEach(function(item, i) {
+            var out = i >= n;
+            if (item.hidden !== out) item.hidden = out;
+            if (out) left++;
+        });
+        card.querySelectorAll('[data-more-base]').forEach(function(line) {
+            var total = (+line.getAttribute('data-more-base') || 0) + left;
+            var count = line.querySelector('[data-more-count]'), words = line.querySelector('[data-more-n]');
+            if (count) count.textContent = total ? ' (' + total + ' more)' : '';
+            if (words) words.textContent = total;
+            if (line.hasAttribute('data-more-only') && line.hidden !== !total) line.hidden = !total;
         });
     }
-    function dashChanged() { dashDirty = true; dashRefresh(); }
-    function dashInit() { dashDirty = false; dashRefresh(); }
+    function dashLayout(card) {
+        if (!card.hasAttribute('data-layout')) return;
+        var items = dashItems(card), body = card.querySelector('[data-dash-preview]'), fit = card.getAttribute('data-layout') === 'fit';
+        var n = fit ? items.length : Math.min(items.length, +card.getAttribute('data-shown') || items.length);
+        dashShowItems(card, items, n);
+        if (!fit || !card.classList.contains('dash-card--fixed') || card.classList.contains('is-collapsed') || !body) return;
+        while (n > 0 && body.scrollHeight > body.clientHeight + 1) dashShowItems(card, items, --n);
+    }
+    document.addEventListener('htmx:afterSwap', function(e) {
+        var card = e.detail.target && e.detail.target.closest && e.detail.target.closest('[data-dash-card]');
+        if (card) dashLayout(card);
+    });
+    function dashPackUnits(grid) {
+        var rem = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16, cs = getComputedStyle(grid);
+        return { track: parseFloat(cs.getPropertyValue('--dash-track')) * rem || 4, gap: parseFloat(cs.columnGap) || 0 };
+    }
+    function dashPackCard(card, units) {
+        var span = String(Math.max(1, Math.ceil((card.getBoundingClientRect().height + units.gap) / units.track - 0.01)));
+        if (card.style.getPropertyValue('--dash-span') !== span) card.style.setProperty('--dash-span', span);
+    }
+    function dashPack() {
+        var grid = document.querySelector('[data-dash-grid]');
+        if (grid === dashPackGrid) return;
+        if (dashPackSizes) dashPackSizes.disconnect();
+        if (dashPackCards) dashPackCards.disconnect();
+        dashPackGrid = grid;
+        dashPackSizes = dashPackCards = null;
+        if (!grid || !window.ResizeObserver || !window.MutationObserver) return;
+        var cards = function() { return Array.prototype.slice.call(grid.querySelectorAll(':scope > [data-dash-card]')); };
+        dashPackSizes = new ResizeObserver(function(entries) {
+            var units = dashPackUnits(grid);
+            entries.forEach(function(entry) {
+                if (entry.target.parentElement !== grid) return;
+                dashLayout(entry.target);
+                dashPackCard(entry.target, units);
+            });
+        });
+        // Every card's span before the grid is packed, so the page is never drawn half laid out.
+        var take = function() {
+            var units = dashPackUnits(grid), all = cards();
+            all.forEach(function(card) { dashLayout(card); dashPackCard(card, units); dashPackSizes.observe(card); });
+            grid.classList.toggle('is-packed', all.length > 0);
+        };
+        take();
+        dashPackCards = new MutationObserver(function(records) {
+            records.forEach(function(record) {
+                Array.prototype.forEach.call(record.removedNodes, function(node) {
+                    if (node.nodeType === 1 && node.parentElement !== grid) dashPackSizes.unobserve(node);
+                });
+            });
+            take();
+        });
+        dashPackCards.observe(grid, { childList: true });
+    }
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', dashPack);
+    else dashPack();
+    ['htmx:afterSwap', 'htmx:historyRestore'].forEach(function(name) { document.addEventListener(name, dashPack); });
+
+    // ── Dashboard editor (pages/core/dashboard.html?edit=1) ──
+    // In the editing grid each [data-dash-card] looks as it will when saved. It moves by its handle (drag it, or the arrow keys on it), is resized by its corner
+    // ([data-dash-resize]: drag it, or the arrow keys on it), and is removed with ×. Add copies a
+    // <template data-dash-template>; a section can be added any number of times, and so can one of
+    // Home's lists (data-type="list", which has no options: it shows what Home shows).
+    // A section's options are in the page's one options panel: choosing the section (a click on it, or
+    // its options button) moves its [data-dash-settings] in there, and its figures follow them as they
+    // change. Save posts the name and the whole layout as JSON (the server checks it). Leaving with
+    // unsaved changes asks first.
+    var dashDirty = false, dashDragging = null, dashOpenCard = null, dashSizing = null;
+    function dashGrid() { return document.querySelector('[data-dash-grid].is-editing'); }
+    function dashCards(grid) { return Array.prototype.slice.call(grid.querySelectorAll(':scope > [data-dash-card]')); }
+    function dashChanged() { dashDirty = true; }
+    function dashInit() {
+        dashDirty = false;
+        dashOpenCard = null;
+        document.body.classList.remove('dash-options-open', 'is-resizing-dash-card');
+    }
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', dashInit);
     else dashInit();
     document.addEventListener('htmx:afterSettle', function(e) { if (e.detail.target && e.detail.target.querySelector('[data-dash-grid]')) dashInit(); });
+
+    // The options panel. A card is a CSS container, so its options can't be fixed to the window from
+    // inside it: they move into the panel while their section is the one chosen, and back afterwards.
+    function dashPanel() { return document.querySelector('[data-dash-options-panel]'); }
+    // The card an element belongs to: the one it is in or, in the options panel, the section chosen.
+    function dashCardOf(el) {
+        return el.closest('[data-dash-card]') || (el.closest('[data-dash-options-panel]') ? dashOpenCard : null);
+    }
+    // A section's options, wherever they are just now.
+    function dashSettings(card) {
+        return card === dashOpenCard ? dashPanel().querySelector('[data-dash-settings]') : card.querySelector('[data-dash-settings]');
+    }
+    function dashClose(focus) {
+        var card = dashOpenCard, panel = dashPanel();
+        if (!card || !panel) return;
+        var settings = panel.querySelector('[data-dash-settings]');
+        dashIconClose();
+        if (settings) {
+            settings.hidden = true;
+            card.insertBefore(settings, card.querySelector('[data-dash-preview]'));
+        }
+        panel.hidden = true;
+        document.body.classList.remove('dash-options-open');
+        card.classList.remove('is-open');
+        dashOpenCard = null;
+        var button = card.querySelector('[data-dash-options]');
+        if (button) {
+            button.setAttribute('aria-expanded', 'false');
+            if (focus) button.focus({ preventScroll: true });
+        }
+    }
+    function dashOpen(card) {
+        var panel = dashPanel(), settings = card.querySelector('[data-dash-settings]');
+        if (!panel || !settings || card === dashOpenCard) return;
+        dashClose(false);
+        dashOpenCard = card;
+        panel.querySelector('[data-dash-options-slot]').appendChild(settings);
+        settings.hidden = false;
+        panel.querySelector('[data-dash-options-name]').textContent = card.querySelector('[data-dash-shown-name]').textContent;
+        panel.hidden = false;
+        document.body.classList.add('dash-options-open');
+        card.classList.add('is-open');
+        var button = card.querySelector('[data-dash-options]');
+        if (button) button.setAttribute('aria-expanded', 'true');
+        card.scrollIntoView({ block: 'nearest' });
+        var first = settings.querySelector('[data-dash-name]');
+        if (first) first.focus({ preventScroll: true });
+    }
 
     function dashMove(card, dir) {
         var grid = card.parentElement, cards = dashCards(grid), j = cards.indexOf(card) + dir;
@@ -1520,44 +1650,53 @@ console.debug('TIDE app.js loading...');
         dashChanged();
         card.scrollIntoView({ block: 'nearest' });
     }
-    function dashResize(card, dir) {
-        var w = +card.getAttribute('data-w'), i = DASH_WIDTHS.indexOf(w);
-        var next = DASH_WIDTHS[Math.max(0, Math.min(DASH_WIDTHS.length - 1, (i < 0 ? DASH_WIDTHS.length - 1 : i) + dir))];
-        card.classList.remove('dash-w-' + w);
-        card.classList.add('dash-w-' + next);
-        card.setAttribute('data-w', next);
-        dashChanged();
-    }
     function dashFocus(card) {
-        var el = card && (card.querySelector('[data-dash-text], [data-dash-name]') || card.querySelector('[data-dash-drag]'));
+        var el = card && (card.querySelector('[data-dash-text]') || card.querySelector('[data-dash-drag]'));
         if (el) el.focus({ preventScroll: true });
     }
     document.addEventListener('click', function(e) {
-        var t = e.target.closest && e.target.closest('[data-dash-step], [data-dash-width], [data-dash-remove], [data-dash-add]');
-        if (!t || t.disabled || !dashGrid()) return;
-        if (t.hasAttribute('data-dash-add')) {
-            var tpl = document.querySelector('template[data-dash-template="' + t.getAttribute('data-dash-add') + '"]');
-            if (!tpl) return;
-            var grid = dashGrid();
-            grid.appendChild(tpl.content.cloneNode(true));
-            var added = dashCards(grid).pop();
-            if (added.getAttribute('data-type') === 'section') dashPreview(added);
-            dashChanged();
-            added.scrollIntoView({ block: 'nearest' });
-            dashFocus(added);
-            return;
-        }
-        var card = t.closest('[data-dash-card]');
-        if (t.hasAttribute('data-dash-step')) { dashMove(card, +t.getAttribute('data-dash-step')); t.focus({ preventScroll: true }); }
-        else if (t.hasAttribute('data-dash-width')) { dashResize(card, +t.getAttribute('data-dash-width')); t.focus({ preventScroll: true }); }
-        else {
+        if (!dashGrid() || !e.target.closest) return;
+        if (e.target.closest('[data-dash-options-close]')) { dashClose(true); return; }
+        var t = e.target.closest('[data-dash-remove], [data-dash-add], [data-dash-options]');
+        if (t && !t.disabled) {
+            if (t.hasAttribute('data-dash-add')) {
+                var tpl = document.querySelector('template[data-dash-template="' + t.getAttribute('data-dash-add') + '"]');
+                if (!tpl) return;
+                var grid = dashGrid();
+                grid.appendChild(tpl.content.cloneNode(true));
+                var added = dashCards(grid).pop(), kind = added.getAttribute('data-type');
+                if (kind === 'section' || kind === 'list') dashPreview(added);     // its figures, or its rows
+                dashChanged();
+                added.scrollIntoView({ block: 'nearest' });
+                if (kind === 'section') dashOpen(added);                            // a new section: choose what it shows
+                else dashFocus(added);
+                return;
+            }
+            var card = t.closest('[data-dash-card]');
+            if (t.hasAttribute('data-dash-options')) {
+                if (card === dashOpenCard) dashClose(true); else dashOpen(card);
+                return;
+            }
+            if (card === dashOpenCard) dashClose(false);
             var after = card.nextElementSibling || card.previousElementSibling;
             card.remove();
             dashChanged();
             if (after && after.hasAttribute('data-dash-card')) dashFocus(after);
+            return;
+        }
+        // A click on a section or a list itself chooses it: its figures and rows are links on the page, but not here.
+        var section = e.target.closest('[data-dash-grid].is-editing > [data-dash-card][data-type="section"], [data-dash-grid].is-editing > [data-dash-card][data-type="list"]');
+        if (section && !e.target.closest('button, input, select, textarea, label')) {
+            e.preventDefault();
+            dashOpen(section);
         }
     });
     document.addEventListener('keydown', function(e) {
+        if (e.key === 'Escape' && dashOpenCard && !dashIconFor && dashGrid()) {      // the icon picker closes first
+            e.preventDefault();
+            dashClose(true);
+            return;
+        }
         var handle = e.target.closest && e.target.closest('[data-dash-drag]');
         var dir = handle && { ArrowUp: -1, ArrowLeft: -1, ArrowDown: 1, ArrowRight: 1 }[e.key];
         if (!dir) return;
@@ -1566,23 +1705,154 @@ console.debug('TIDE app.js loading...');
         handle.focus({ preventScroll: true });
     });
     document.addEventListener('input', function(e) {
-        if (e.target.closest && e.target.closest('[data-dash-text], [data-dash-name], [data-dash-editbar]')) dashDirty = true;
+        if (!e.target.closest) return;
+        if (e.target.closest('[data-dash-text], [data-dash-name], [data-dash-editbar]')) dashDirty = true;
+        // A section's name, as it is typed: on the section and on the panel.
+        var name = e.target.closest('[data-dash-name]'), card = name && dashCardOf(name);
+        if (!card) return;
+        var shown = name.value.trim() || name.getAttribute('placeholder') || '';
+        card.querySelector('[data-dash-shown-name]').textContent = shown;
+        card.setAttribute('aria-label', shown);
+        if (card === dashOpenCard) dashPanel().querySelector('[data-dash-options-name]').textContent = shown;
     });
 
-    // A card as the server stores it. A section: its name, the cards it shows, its filters (each
-    // [data-dash-filter] by name; ticked boxes of one name make a list) and what it compares with.
+    // Resizing. The corner sets a card's width in twelfths of the page (the grid's columns) and, once
+    // it is drawn up or down, a height of its own in rows of the grid's --dash-row (a list or a text
+    // block scrolls inside it; a section's tiles grow to fill it); a card never given one is as tall
+    // as what it shows, and a double-click on the corner, or Delete, gives it that back. Its size
+    // shows beside the corner while it changes, and the cards after it repack as it does.
+    function dashLimits(grid) {
+        var n = function(k, d) { return +grid.getAttribute(k) || d; };
+        return { wMin: n('data-w-min', 2), wMax: n('data-w-max', 12), hMin: n('data-h-min', 4), hMax: n('data-h-max', 80) };
+    }
+    function dashRowPx(grid) {
+        var row = getComputedStyle(grid).getPropertyValue('--dash-row').trim();
+        var px = parseFloat(row) * (/rem$/.test(row) ? parseFloat(getComputedStyle(document.documentElement).fontSize) : 1);
+        return px > 0 ? px : 20;
+    }
+    function dashSize(card, w, h) {
+        var old = +card.getAttribute('data-w');
+        if (w !== old) {
+            card.classList.remove('dash-w-' + old);
+            card.classList.add('dash-w-' + w);
+            card.setAttribute('data-w', w);
+        }
+        card.setAttribute('data-h', h);
+        card.classList.toggle('dash-card--fixed', h > 0);
+        if (h > 0) card.style.setProperty('--dash-h', h); else card.style.removeProperty('--dash-h');
+    }
+    // A section given a height is never shorter than its tiles need (they don't scroll: style.css), so
+    // a height below that is brought up to it: the size shown and saved is the size the card has.
+    function dashFit(card, h, rowPx, lim) {
+        if (!h || card.getAttribute('data-type') !== 'section' || card.hasAttribute('data-layout')) return h;
+        var need = Math.ceil(card.getBoundingClientRect().height / rowPx - 0.01);
+        if (need <= h) return h;
+        h = Math.min(lim.hMax, need);
+        dashSize(card, +card.getAttribute('data-w'), h);
+        return h;
+    }
+    function dashSizeLabel(card, rowPx) {
+        var label = card.querySelector('[data-dash-size]');
+        if (!label) return;
+        var h = +card.getAttribute('data-h'), tall = !card.querySelector('[data-dash-resize-wide]');
+        label.textContent = card.getAttribute('data-w') + ' of 12 wide'
+            + (!tall ? '' : h ? ', ' + Math.round(h * rowPx) + ' px tall' : ', its own height');
+    }
+    function dashSizingEnd(e) {
+        var s = dashSizing;
+        if (!s || (e && e.pointerId !== s.id)) return;
+        dashSizing = null;
+        s.card.classList.remove('is-resizing');
+        document.body.classList.remove('is-resizing-dash-card');
+    }
+    document.addEventListener('pointerdown', function(e) {
+        var handle = e.target.closest && e.target.closest('[data-dash-resize]'), grid = handle && dashGrid();
+        if (!grid || e.button) return;
+        e.preventDefault();
+        var card = handle.closest('[data-dash-card]'), g = grid.getBoundingClientRect(), r = card.getBoundingClientRect();
+        var gap = parseFloat(getComputedStyle(grid).columnGap) || 0;
+        dashSizing = { card: card, id: e.pointerId, left: r.left, top: r.top, startY: e.clientY, gap: gap,
+                       col: (g.width - 11 * gap) / 12 + gap, row: dashRowPx(grid), lim: dashLimits(grid),
+                       wide: handle.hasAttribute('data-dash-resize-wide'), tall: +card.getAttribute('data-h') > 0 };
+        try { handle.setPointerCapture(e.pointerId); } catch (_) { /* the page still gets the moves */ }
+        card.classList.add('is-resizing');
+        document.body.classList.add('is-resizing-dash-card');
+        dashSizeLabel(card, dashSizing.row);
+        handle.focus({ preventScroll: true });
+    });
+    document.addEventListener('pointermove', function(e) {
+        var s = dashSizing;
+        if (!s || e.pointerId !== s.id) return;
+        var clamp = function(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); };
+        var w = clamp(Math.round((e.clientX - s.left + s.gap) / s.col), s.lim.wMin, s.lim.wMax);
+        // A height follows only once the corner has been drawn up or down: a sideways drag leaves a card its own.
+        if (!s.wide && !s.tall && Math.abs(e.clientY - s.startY) > 12) s.tall = true;
+        var h = s.tall ? clamp(Math.round((e.clientY - s.top) / s.row), s.lim.hMin, s.lim.hMax) : 0;
+        var was = s.card.getAttribute('data-w') + ' ' + s.card.getAttribute('data-h');
+        if (w + ' ' + h !== was) {
+            dashSize(s.card, w, h);
+            dashFit(s.card, h, s.row, s.lim);
+            if (s.card.getAttribute('data-w') + ' ' + s.card.getAttribute('data-h') !== was) dashChanged();
+        }
+        dashSizeLabel(s.card, s.row);
+    });
+    document.addEventListener('pointerup', dashSizingEnd);
+    document.addEventListener('pointercancel', dashSizingEnd);
+    document.addEventListener('dblclick', function(e) {
+        var handle = e.target.closest && e.target.closest('[data-dash-resize]');
+        if (!handle || !dashGrid() || handle.hasAttribute('data-dash-resize-wide')) return;
+        var card = handle.closest('[data-dash-card]');
+        if (!+card.getAttribute('data-h')) return;
+        dashSize(card, +card.getAttribute('data-w'), 0);
+        dashChanged();
+        dashSizeLabel(card, dashRowPx(dashGrid()));
+    });
+    document.addEventListener('focusin', function(e) {
+        var handle = e.target.closest && e.target.closest('[data-dash-resize]');
+        if (handle && dashGrid()) dashSizeLabel(handle.closest('[data-dash-card]'), dashRowPx(dashGrid()));
+    });
+    document.addEventListener('keydown', function(e) {
+        var handle = e.target.closest && e.target.closest('[data-dash-resize]'), grid = handle && dashGrid();
+        if (!grid) return;
+        var card = handle.closest('[data-dash-card]'), lim = dashLimits(grid), row = dashRowPx(grid);
+        var w = +card.getAttribute('data-w'), h = +card.getAttribute('data-h'), tall = !handle.hasAttribute('data-dash-resize-wide');
+        if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+            w = Math.max(lim.wMin, Math.min(lim.wMax, w + (e.key === 'ArrowRight' ? 1 : -1)));
+        } else if (tall && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
+            if (!h) h = Math.round(card.getBoundingClientRect().height / row);       // from the height it has now
+            h = Math.max(lim.hMin, Math.min(lim.hMax, h + (e.key === 'ArrowDown' ? 1 : -1)));
+        } else if (tall && (e.key === 'Delete' || e.key === 'Backspace')) {
+            h = 0;
+        } else {
+            return;
+        }
+        e.preventDefault();
+        dashSize(card, w, h);
+        dashFit(card, h, row, lim);
+        dashChanged();
+        dashSizeLabel(card, row);
+    });
+
+    // A card as the server stores it: its width, its height if it was given one, and what it shows. A
+    // section: its name, the cards it shows, its filters (each [data-dash-filter] by name; ticked
+    // boxes of one name make a list) and what it compares with, read from its options wherever they are.
     function dashCardData(c) {
         var card = { type: c.getAttribute('data-type'), w: +c.getAttribute('data-w') }, text = c.querySelector('[data-dash-text]');
+        if (+c.getAttribute('data-h') > 0) card.h = +c.getAttribute('data-h');
         if (text) card.text = text.value;
+        if (c.getAttribute('data-layout') === 'fit') card.fit = true;          // a card that lists things, set to Fit
+        if (card.type === 'list') card.list = c.getAttribute('data-list');     // one of Home's lists: its Layout and Items shown are its options
+        if (card.type === 'list' && !card.fit && +c.getAttribute('data-shown')) card.shown = +c.getAttribute('data-shown');
         if (card.type !== 'section') return card;
+        var s = dashSettings(c);
         card.source = c.getAttribute('data-source');
-        card.name = c.querySelector('[data-dash-name]').value;
+        card.name = s.querySelector('[data-dash-name]').value;
         card.icon = c.getAttribute('data-icon') || '';
-        var compare = c.querySelector('[data-dash-compare]');
+        var compare = s.querySelector('[data-dash-compare]');
         card.compare = compare ? compare.value : '';
-        card.metrics = Array.prototype.map.call(c.querySelectorAll('[data-dash-metric]:checked'), function(b) { return b.value; });
+        card.metrics = Array.prototype.map.call(s.querySelectorAll('[data-dash-metric]:checked'), function(b) { return b.value; });
         card.filters = {};
-        c.querySelectorAll('[data-dash-filter]').forEach(function(el) {
+        s.querySelectorAll('[data-dash-filter]').forEach(function(el) {
             var key = el.getAttribute('data-dash-filter');
             if (el.type === 'checkbox') {
                 card.filters[key] = card.filters[key] || [];
@@ -1620,7 +1890,7 @@ console.debug('TIDE app.js loading...');
             var reopen = dashIconFor !== toggle || picker.hidden;
             dashIconClose();
             if (!reopen) return;
-            var current = toggle.closest('[data-dash-card]').getAttribute('data-icon') || '';
+            var current = dashCardOf(toggle).getAttribute('data-icon') || '';
             picker.querySelectorAll('[data-dash-icon-pick]').forEach(function(b) {
                 b.classList.toggle('is-current', b.getAttribute('data-dash-icon-pick') === current);
             });
@@ -1638,12 +1908,14 @@ console.debug('TIDE app.js loading...');
         if (pick && dashIconFor) {
             var name = pick.getAttribute('data-dash-icon-pick'), button = dashIconFor;
             var shown = picker.querySelector('[data-dash-icon-pick="' + (name || button.getAttribute('data-default-icon')) + '"] svg');
-            button.closest('[data-dash-card]').setAttribute('data-icon', name);
+            var owner = dashCardOf(button), head = owner.querySelector('[data-dash-shown-icon]');
+            owner.setAttribute('data-icon', name);
             if (shown) {
                 var svg = shown.cloneNode(true);
                 svg.setAttribute('width', '20');
                 svg.setAttribute('height', '20');
                 button.replaceChildren(svg);
+                if (head) head.replaceChildren(svg.cloneNode(true));      // the section's heading shows it too
             }
             dashDirty = true;
             dashIconClose();
@@ -1681,15 +1953,36 @@ console.debug('TIDE app.js loading...');
             if (!settings || !dashGrid()) return;
             if (name === 'input' && e.target.type !== 'text' && e.target.type !== 'number') return;
             dashDirty = true;
-            dashPreview(settings.closest('[data-dash-card]'));
+            if (e.target.matches('[data-dash-layout]')) {                  // Scroll or Fit: nothing to fetch
+                var card = dashCardOf(settings), items = settings.querySelector('[data-dash-items-field]');
+                card.setAttribute('data-layout', e.target.value);
+                if (items) items.hidden = e.target.value === 'fit';         // Items shown is Scroll's
+                dashLayout(card);
+                return;
+            }
+            if (e.target.matches('[data-dash-items]')) {                   // Items shown: its rows are drawn, hidden
+                var n = Math.round(+e.target.value), listCard = dashCardOf(settings);
+                if (n >= 1 && n <= (+e.target.max || n)) {
+                    listCard.setAttribute('data-shown', n);
+                    dashLayout(listCard);
+                } else if (name === 'change') {
+                    e.target.value = listCard.getAttribute('data-shown');    // left out of range: back to what it shows
+                }
+                return;
+            }
+            dashPreview(dashCardOf(settings));
         });
     });
 
-    // Drag: the card follows the pointer, landing before or after the card under it (beside it, or
-    // above or below a full-width one).
+    // Drag: the card follows the pointer, landing before or after the card under it: before when the
+    // pointer is in that card's top left half, after in its bottom right (the order runs across, then
+    // down), whatever the card's shape. Landing moves the cards about, so the next landing waits for
+    // the pointer to have moved on: otherwise the card that slid under it would send it straight back.
+    var dashLanded = null;
     document.addEventListener('dragstart', function(e) {
         var handle = e.target.closest && e.target.closest('[data-dash-drag]');
         if (!handle) return;
+        dashLanded = null;
         dashDragging = handle.closest('[data-dash-card]');
         dashDragging.classList.add('is-dragging');
         e.dataTransfer.effectAllowed = 'move';
@@ -1705,16 +1998,27 @@ console.debug('TIDE app.js loading...');
         e.preventDefault();
         e.dataTransfer.dropEffect = 'move';
         var over = e.target.closest('[data-dash-card]');
+        if (over === dashDragging) return;
+        if (dashLanded && Math.abs(e.clientX - dashLanded.x) < 24 && Math.abs(e.clientY - dashLanded.y) < 24) return;
         if (!over) {
-            var last = dashCards(grid).pop();
-            if (last && last !== dashDragging && e.clientY > last.getBoundingClientRect().bottom) grid.appendChild(dashDragging);
+            // An empty space, such as the room under a short card: after the last card that starts
+            // above the pointer (every card after it starts lower down), so it lands in that space
+            // if it fits there.
+            var others = dashCards(grid).filter(function(c) { return c !== dashDragging; });
+            var above = others.filter(function(c) { return c.getBoundingClientRect().top <= e.clientY; });
+            var next = (above.length ? above[above.length - 1].nextElementSibling : others[0]) || null;
+            if (next === dashDragging) next = dashDragging.nextElementSibling;
+            if (dashDragging.nextElementSibling === next) return;
+            grid.insertBefore(dashDragging, next || null);
+            dashLanded = { x: e.clientX, y: e.clientY };
             return;
         }
-        if (over === dashDragging) return;
-        var r = over.getBoundingClientRect(), wide = r.width > grid.getBoundingClientRect().width * 0.9;
-        var after = wide ? e.clientY > r.top + r.height / 2 : e.clientX > r.left + r.width / 2;
+        var r = over.getBoundingClientRect();
+        var after = (e.clientX - r.left) / r.width + (e.clientY - r.top) / r.height > 1;
         var ref = after ? over.nextElementSibling : over;
-        if (ref !== dashDragging) grid.insertBefore(dashDragging, ref);
+        if (ref === dashDragging) return;
+        grid.insertBefore(dashDragging, ref);
+        dashLanded = { x: e.clientX, y: e.clientY };
     });
     document.addEventListener('drop', function(e) { if (dashDragging) e.preventDefault(); });
     document.addEventListener('dragend', function() {
@@ -1835,6 +2139,43 @@ console.debug('TIDE app.js loading...');
     document.addEventListener('keydown', function(e) { if (e.key === 'Escape') hideTip(); }, true);
     document.addEventListener('scroll', hideTip, true);
     document.addEventListener('htmx:afterSwap', function() { if (tipFor && !tipFor.isConnected) hideTip(); });
+
+    // ── Figure tips on screen: a figure card's breakdown (.metric-card--tip > .metric-tip) ──
+    // style.css opens it under its card on hover or focus. Here it is placed centred under the card and
+    // kept in the window, clear of the sidebar and of the dashboard editor's options panel: a card at the
+    // start of a wrapped row, or in the page's left-hand column, would otherwise open it under the
+    // sidebar. Where there is no room below it opens above.
+    function placeMetricTip(card, again) {
+        var tip = card.querySelector(':scope > .metric-tip');
+        if (!tip) return;
+        tip.style.left = tip.style.right = tip.style.transform = tip.style.top = tip.style.bottom = '';
+        var r = tip.getBoundingClientRect();
+        if (!r.width) {                             // not showing yet: once more, when it is
+            if (!again) requestAnimationFrame(function() { placeMetricTip(card, true); });
+            return;
+        }
+        var c = card.getBoundingClientRect(), lo = 8, hi = document.documentElement.clientWidth - 8;
+        var sidebar = document.querySelector('.sidebar'), panel = document.querySelector('[data-dash-options-panel]:not([hidden])');
+        if (sidebar && sidebar.offsetWidth) lo = Math.max(lo, sidebar.getBoundingClientRect().right + 8);
+        if (panel) hi = Math.min(hi, panel.getBoundingClientRect().left - 8);
+        var left = Math.max(lo, Math.min(c.left + (c.width - r.width) / 2, hi - r.width));
+        tip.style.left = Math.round(left - c.left - card.clientLeft) + 'px';
+        tip.style.right = 'auto';
+        tip.style.transform = 'none';
+        var vh = document.documentElement.clientHeight;
+        if (r.bottom > vh - 4 && c.top - r.height - 6 >= 4) {
+            tip.style.top = 'auto';
+            tip.style.bottom = 'calc(100% + 6px)';
+        }
+    }
+    document.addEventListener('mouseover', function(e) {
+        var card = e.target.closest && e.target.closest('.metric-card--tip');
+        if (card && !(e.relatedTarget && card.contains(e.relatedTarget))) placeMetricTip(card);
+    });
+    document.addEventListener('focusin', function(e) {
+        var card = e.target.closest && e.target.closest('.metric-card--tip');
+        if (card) placeMetricTip(card);
+    });
 
     // ── Folds remembered: one mechanism for every fold that keeps its state ──
     // A fold is a <details data-fold="name">, a panel folded by its head (.rm-panel / .sys-section
@@ -2051,6 +2392,16 @@ console.debug('TIDE app.js loading...');
         menu.classList.remove('rh-more__menu--float');
         ['top', 'bottom', 'right', 'left'].forEach(function (k) { menu.style[k] = ''; });
     }
+    // A menu hangs from its button's right edge. One that would then start under the sidebar, or off
+    // the window's left (its button sits at the left of a narrow page), hangs from the left edge.
+    function alignMoreMenu(menu, toggle) {
+        var side = document.querySelector('.sidebar');
+        var least = Math.max(4, side ? side.getBoundingClientRect().right + 4 : 4);
+        if (menu.getBoundingClientRect().left >= least) return;
+        menu.style.right = 'auto';
+        menu.style.left = menu.classList.contains('rh-more__menu--float')
+            ? Math.max(least, toggle.getBoundingClientRect().left) + 'px' : '0';
+    }
     function placeMoreMenu(menu, toggle) {
         sinkMoreMenu(menu);
         var bottom = window.innerHeight;
@@ -2062,7 +2413,7 @@ console.debug('TIDE app.js loading...');
             }
         }
         var m = menu.getBoundingClientRect();
-        if (m.bottom <= bottom) return;
+        if (m.bottom <= bottom) { alignMoreMenu(menu, toggle); return; }
         var t = toggle.getBoundingClientRect(), gap = 4;
         menu.classList.add('rh-more__menu--float');
         menu.style.right = (window.innerWidth - t.right) + 'px';
@@ -2072,6 +2423,7 @@ console.debug('TIDE app.js loading...');
             menu.style.top = 'auto';
             menu.style.bottom = (window.innerHeight - t.top + gap) + 'px';
         }
+        alignMoreMenu(menu, toggle);
     }
     function closeFloatingMore(e) {
         var open = document.querySelector('.rh-more__menu--float:not([hidden])');

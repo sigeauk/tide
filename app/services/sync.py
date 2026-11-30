@@ -8,6 +8,9 @@ import os
 import sys
 
 from app.services import errors, tls
+from app.services import rule_facts as _rule_facts
+
+from app.log import siem_label, client_label
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +53,8 @@ _TENANT_DETECTION_RULES_COLUMNS: tuple = (
     ("rule_language",      "VARCHAR"),
     ("rule_type",          "VARCHAR"),
     ("rule_updated_at",    "TIMESTAMP"),
+    # What TIDE works out about each rule from its JSON, and its score detail (app.services.rule_facts).
+    *((_name, _ddl) for _name, _ddl, _dtype in _rule_facts.COLUMNS),
 )
 
 
@@ -315,12 +320,32 @@ def ensure_all_tenant_detection_rules_schemas() -> None:
                 except Exception as exc:
                     logger.error(
                         "Tenant detection_rules schema check failed for "
-                        "%s (%s): %s", client_id[:8], db_filename, exc,
+                        "%s (%s): %s", client_label(client_id), db_filename, exc,
                     )
+                    continue
+                _fill_rule_facts(client_id)
     except Exception as exc:
         logger.error(
             "Tenant detection_rules schema sweep failed: %s", exc,
         )
+
+
+def _fill_rule_facts(client_id: str) -> None:
+    """At start-up: work out the facts of the client's stored rules that are behind rule_facts.FACTS_VERSION
+    (written before them, or by an older TIDE), from their JSON. Once after an upgrade; a count after that.
+    Never stops start-up: readers have the JSON meanwhile, and the next start tries again."""
+    import time as _time
+    from app.services.database import get_database_service
+    from app.services.tenant_manager import tenant_context_for
+    started = _time.perf_counter()
+    try:
+        with tenant_context_for(client_id), get_database_service().get_connection() as conn:
+            filled = _rule_facts.fill(conn)
+        if filled:
+            logger.info("Rule facts worked out for %d stored rule(s) of client %s in %.1f s",
+                        filled, client_label(client_id), _time.perf_counter() - started)
+    except Exception:  # noqa: BLE001 - see above
+        logger.warning("Could not work out the rule facts of client %s", client_label(client_id), exc_info=True)
 
 
 # Back-compat alias \u2014 some external callers / tests imported the old name.
@@ -578,9 +603,14 @@ def run_mitre_sync(client_id: str | None = None):
 _HOST_DOWN = (errors.S503, errors.S495)
 
 
-def _reachable_spaces(db, elastic_helper, siem: dict, kibana_url: str, token: str, spaces: list) -> tuple:
+def _reachable_spaces(db, elastic_helper, siem: dict, kibana_url: str, token: str, spaces: list,
+                      reads=None) -> tuple:
     """Ping each linked space of ``siem`` before pulling it: ``(the spaces to read, {space: reason} of
     those only slow to answer)``.
+
+    The first space says whether the host is there at all; once it is, the others are pinged side by
+    side (``reads``), so three spaces slow to answer cost one wait, not three. What each said is kept
+    in the spaces' order, as it always was.
 
     Each result is stored per (siem_id, space) so the Rules page can show that destination's
     rules as "SIEM offline" (kept from TIDE's last copy, never deprecated for it) until a later
@@ -591,12 +621,24 @@ def _reachable_spaces(db, elastic_helper, siem: dict, kibana_url: str, token: st
     nothing (fetch_detection_rules). Skipping it left a large space's rules out of the sync, and out
     of TIDE altogether until a sync caught it fast. Its reachability is stored after the read
     (``_record_slow_spaces``)."""
+    from app.services import side_by_side
+    reads = reads or side_by_side.ONE_AT_A_TIME
     reachable, slow = [], {}
     host_down = ""
-    for space in spaces:
-        ok, reason = (False, host_down) if host_down else elastic_helper.ping_detection_space(kibana_url, token, space)
+    pings: dict = {}
+
+    def pinged(sp):
+        if sp not in pings:
+            pings[sp] = reads.submit(elastic_helper.ping_detection_space, kibana_url, token, sp)
+        return pings[sp]
+
+    for n, space in enumerate(spaces):
+        ok, reason = (False, host_down) if host_down else pinged(space).result()
         if not ok and getattr(reason, "code", None) in _HOST_DOWN:
             host_down = reason
+        elif n == 0:
+            for other in spaces[1:]:
+                pinged(other)           # the host is there: its other spaces, side by side
         if not ok and getattr(reason, "code", None) == errors.S504:
             logger.warning("SIEM '%s' space '%s' didn't answer the check before sync in time (%s); reading it anyway.",
                            siem.get("label"), space, reason)
@@ -616,14 +658,18 @@ def _reachable_spaces(db, elastic_helper, siem: dict, kibana_url: str, token: st
 
 
 def _read_exception_lists(db, client_id: str, siem: dict, siem_id: str, spaces: list, siem_df, kurl: str,
-                          token: str) -> None:
+                          token: str, reads=None) -> None:
     """The exception lists the rules use (Rule Monitoring, #75): what changed since the last read goes
     into the history of each rule using the list. The rules just read (``siem_df``) say which lists they
     use: they aren't stored until later. Each space on its own (#116): one Kibana won't give doesn't stop
-    the next, and is a failed step of the sync, with which lists, why and its code."""
-    from app.services import rule_exceptions, sync_runs
+    the next, and is a failed step of the sync, with why and its code, and which lists with the rules
+    using each; one Kibana says doesn't exist is Rule Monitoring's, not a failed step. Kibana is asked
+    about the spaces side by side (``reads``); what it says of each is kept in turn."""
+    import time as _time
+    from app.services import rule_exceptions, side_by_side, sync_runs
+    reads = reads or side_by_side.ONE_AT_A_TIME
     try:
-        users = rule_exceptions.list_users(siem_df)
+        users, names = rule_exceptions.list_users(siem_df), rule_exceptions.rule_names(siem_df)
         with db.get_connection() as conn:
             wanted = {sp: rule_exceptions.space_lists(conn, siem_id, sp) | {key for key in users.get(sp, {})}
                       for sp in spaces}
@@ -631,10 +677,20 @@ def _read_exception_lists(db, client_id: str, siem: dict, siem_id: str, spaces: 
         logger.warning("Could not read the exception lists of SIEM '%s'", siem.get("label"), exc_info=True)
         sync_runs.step_failed("Exceptions", exc)
         return
+    asked = {sp: reads.submit(rule_exceptions.fetch, kurl, token, sp, lists) for sp, lists in wanted.items()}
     for sp, lists in wanted.items():
+        kept_ms = 0.0
         try:
-            rule_exceptions.read_lists(db, client_id, siem_id, sp, lists, kurl, token,
-                                       {lid: ids for (lid, _ns), ids in users.get(sp, {}).items()})
+            try:
+                fetched = asked[sp].result()
+                started = _time.perf_counter()
+                try:
+                    rule_exceptions.keep(db, client_id, siem_id, sp, fetched,
+                                         {lid: ids for (lid, _ns), ids in users.get(sp, {}).items()}, names.get(sp))
+                finally:
+                    kept_ms = (_time.perf_counter() - started) * 1000
+            finally:
+                sync_runs.timed(f"Exception lists: {sp}", asked[sp].ms + kept_ms, f"{len(lists)} list(s)")
         except Exception as exc:
             logger.warning("Could not read the exception lists of SIEM '%s' space '%s': %s", siem.get("label"), sp, exc,
                            extra={"code": errors.classify(exc)})
@@ -733,6 +789,108 @@ def _fetch_wazuh(db, client_id: str, siem: dict, spaces: list, weights, frames: 
                 siem.get("label"), len(spaces))
 
 
+def _alerts_of(kurl: str, token: str, space: str, chosen) -> dict:
+    """One space's alert counts and, where they could be read and the client's outcome mapping is known
+    (``chosen``), its closed cases and what its alerts turned out to be: ``{"counts", "cases", "outcomes"}``
+    with each one's time (``…_ms``), or its exception (``…_error``) in place of the answer. It only asks
+    Kibana, so the spaces are asked side by side and none waits for the rules to be read (side_by_side);
+    ``run_elastic_sync`` keeps what came back, in the order and with the checks it always had."""
+    import time as _time
+    import elastic_helper
+    from app.services import rule_outcomes
+    out: dict = {}
+
+    def ask(name, fn, *args):
+        started = _time.perf_counter()
+        try:
+            out[name] = fn(*args)
+        except Exception as exc:  # noqa: BLE001 - raised where it is kept, as it was when asked there
+            out[f"{name}_error"] = exc
+        out[f"{name}_ms"] = (_time.perf_counter() - started) * 1000
+        return name in out
+
+    if not ask("counts", elastic_helper.fetch_alert_counts, kurl, token, space):
+        return out
+    if chosen is None or not (out["counts"] or {}).get("ok"):
+        return out
+    if ask("cases", elastic_helper.fetch_closed_cases, kurl, token, space):
+        ask("outcomes", lambda: elastic_helper.fetch_alert_outcomes(
+            kurl, token, space, rule_outcomes.script_params(chosen, out["cases"])))
+    return out
+
+
+def _check_siem(db, client_id: str, checking: dict, reads) -> None:
+    """The second stage's checks of one Elastic SIEM's spaces, once their rules are saved (Rule Monitoring
+    and Rule Tuning): each space's alerts, closed cases and outcomes, asked for first so Kibana answers them
+    alongside the rest; the newest events, ingest delay and fields with data (``checking["later"]``,
+    elastic_helper._process_rules); then the alerts kept, and the exception lists. A check that fails is a
+    failed step of the sync; its last answers stand."""
+    from app.services import rule_alerts, rule_outcomes, sync_runs
+    siem, siem_id, spaces = checking["siem"], checking["siem_id"], checking["spaces"]
+    kurl, token = checking["kurl"], checking["token"]
+    chosen = mapping_failed = None
+    try:
+        chosen = rule_outcomes.mapping(db, client_id)
+    except Exception as _exc:  # noqa: BLE001 - reported below, with the outcomes
+        mapping_failed = _exc
+    alerts = {sp: reads.submit(_alerts_of, kurl, token, sp, chosen) for sp in spaces}
+    # The newest event in each index pattern, whether recent events fill the fields rules match on, and
+    # how late events arrive (Rule Monitoring): their last answers stand when they fail.
+    for asking in checking["later"]:
+        try:
+            asking(reads)
+        except Exception as _exc:  # noqa: BLE001 - the other checks go on
+            logger.warning("Could not check the data of SIEM '%s'", siem.get("label"), exc_info=True)
+            sync_runs.step_failed("Data checks", _exc)
+    for step, check in checking["checks"]:
+        if check.error:
+            sync_runs.step_failed(step, check.error)
+    # Each rule's alerts in each space read (Rule Monitoring): a key that can't read them is reported on the
+    # destination, not as a failed sync.
+    asked: dict = {}
+    try:
+        read = {}
+        for sp in spaces:
+            asked[sp] = alerts[sp].result()
+            sync_runs.timed(f"Alert counts: {sp}", asked[sp].get("counts_ms", 0))
+            if "counts_error" in asked[sp]:
+                raise asked[sp]["counts_error"]
+            read[sp] = asked[sp]["counts"]
+        # Keeping them is a step of its own: a busy space's counts are thousands of rows.
+        with sync_runs.step("Saving alert counts") as _s, db.get_connection() as _conn:
+            _kept = sum(rule_alerts.store(_conn, siem_id, sp, result) for sp, result in read.items())
+            _s["note"] = f"{_kept} alerts in {len(read)} space(s)"
+    except Exception as _exc:
+        read = {}
+        logger.warning("Could not count the alerts of SIEM '%s'", siem.get('label'), exc_info=True)
+        sync_runs.step_failed("Alert counts", _exc)
+    # What those alerts turned out to be (rule tuning): the space's closed cases, then each alert's outcome
+    # by the client's mappings. Only where its alerts could be read; a key without Cases read is reported on
+    # the destination, not as a failed sync.
+    try:
+        if mapping_failed is not None:
+            raise mapping_failed
+        for sp in spaces:
+            if not (read.get(sp) or {}).get("ok"):
+                continue
+            got = asked[sp]
+            sync_runs.timed(f"Closed cases: {sp}", got.get("cases_ms", 0))
+            if "cases_error" in got:
+                raise got["cases_error"]
+            sync_runs.timed(f"Alert outcomes: {sp}", got.get("outcomes_ms", 0))
+            if "outcomes_error" in got:
+                raise got["outcomes_error"]
+            cases, found = got["cases"], got["outcomes"]
+            with sync_runs.step(f"Saving alert outcomes: {sp}"), db.get_connection() as _conn:
+                rule_outcomes.store(_conn, siem_id, sp, found, cases, chosen)
+            if not found.get("ok"):
+                sync_runs.step_failed("Alert outcomes", found.get("error") or "no answer")
+    except Exception as _exc:
+        logger.warning("Could not read the alert outcomes of SIEM '%s'", siem.get('label'), exc_info=True)
+        sync_runs.step_failed("Alert outcomes", _exc)
+    _read_exception_lists(db, client_id, siem, siem_id, spaces, checking["rules"], kurl, token, reads)
+
+
 def _record_space_fetch(db, siem_id: str, space: str, diag: dict) -> None:
     """``record_space_fetch`` for Diagnostics; never fails the sync."""
     try:
@@ -742,7 +900,7 @@ def _record_space_fetch(db, siem_id: str, space: str, diag: dict) -> None:
 
 
 def run_elastic_sync(client_id: str, force_mapping: bool = False, only_siem_id: str | None = None,
-                     only_space: str | None = None):
+                     only_space: str | None = None, on_rules=None):
     """Per-tenant Elastic detection-rule sync.
 
     ``client_id`` is **required**. Detection rules live in the tenant's own
@@ -771,7 +929,26 @@ def run_elastic_sync(client_id: str, force_mapping: bool = False, only_siem_id: 
     the client maps to. For a slow or heavily-loaded Elastic, syncing one
     destination at a time avoids paying the cost of every other linked
     destination just to refresh one.
+
+    One sync of a client runs at a time (``sync_gate``): asked for while another is running, this one
+    waits for it to end and then runs, and the wait is a step of its own.
+
+    Two stages, one run (decided 2026-11-27, D1): the rules first (read, scored, saved, their history and
+    origins), so Rule Health is up to date as soon as they are, then the checks of them (Rule Monitoring
+    and Rule Tuning: Elasticsearch's data, the alerts, the exception lists, GitLab, Elastic's validator).
+    ``on_rules(count)`` is called between the two, for whoever watches the sync (its tracker). It returns
+    once both are done, as before.
     """
+    from app.services import sync_gate, sync_runs
+    with sync_gate.turn(client_id) as waited:
+        if waited >= sync_gate.NOTED_S:
+            sync_runs.timed("Waiting for another sync of this client", waited * 1000)
+        return _sync_rules(client_id, force_mapping, only_siem_id, only_space, on_rules)
+
+
+def _sync_rules(client_id: str, force_mapping: bool = False, only_siem_id: str | None = None,
+                only_space: str | None = None, on_rules=None):
+    """``run_elastic_sync``'s work, once it is this sync's turn."""
     if not client_id:
         raise ValueError(
             "run_elastic_sync requires client_id — detection rules are "
@@ -792,7 +969,8 @@ def run_elastic_sync(client_id: str, force_mapping: bool = False, only_siem_id: 
         # Change to app dir so relative imports in elastic_helper work
         original_cwd = os.getcwd()
         os.chdir(app_dir)
-        
+        reads = None        # the sync's side-by-side reads, once it starts asking; closed in the finally
+
         try:
             import time as _time
             import elastic_helper
@@ -811,7 +989,7 @@ def run_elastic_sync(client_id: str, force_mapping: bool = False, only_siem_id: 
             pairs = db.get_client_siem_scopes(client_id) or []
             if not pairs:
                 logger.warning(
-                    f"Per-client sync: client_id={client_id} has no "
+                    f"Per-client sync: client {client_label(client_id)} has no "
                     f"client_siem_map rows — nothing to sync."
                 )
                 return 0
@@ -830,8 +1008,8 @@ def run_elastic_sync(client_id: str, force_mapping: bool = False, only_siem_id: 
                     client_scope = {only_siem_id: {only_space}}
                 else:
                     logger.warning(
-                        f"Per-client sync: requested scope siem_id={only_siem_id} "
-                        f"space={only_space!r} is not linked to client_id={client_id} — nothing to sync."
+                        f"Per-client sync: requested scope SIEM {siem_label(only_siem_id)} "
+                        f"space={only_space!r} is not linked to client {client_label(client_id)} — nothing to sync."
                     )
                     return 0
 
@@ -845,7 +1023,7 @@ def run_elastic_sync(client_id: str, force_mapping: bool = False, only_siem_id: 
             _tenant_path = resolve_tenant_db_path(client_id, _get_settings().data_dir)
             if not _tenant_path:
                 logger.error(
-                    f"Per-client sync: client_id={client_id} has no tenant "
+                    f"Per-client sync: client {client_label(client_id)} has no tenant "
                     f"DB file registered (clients.db_filename is NULL or "
                     f"file missing). Re-create the tenant via the "
                     f"Management page."
@@ -853,19 +1031,20 @@ def run_elastic_sync(client_id: str, force_mapping: bool = False, only_siem_id: 
                 return 0
             _prev_tenant_path = get_tenant_db_path()
             set_tenant_context(_tenant_path)
-            logger.info(f"Starting Elastic sync for client_id={client_id} → {_tenant_path}")
+            logger.info(f"Starting Elastic sync for client {client_label(client_id)} → {_tenant_path}")
             _t_start = _time.perf_counter()
-            try:
-                result = db.normalize_baseline_rule_refs(client_id=client_id)
-                if result.get("changed") or result.get("ambiguous"):
-                    logger.info("Baseline rule identity normalization: %s", result)
-            except Exception:
-                logger.warning("Baseline rule identity normalization failed", exc_info=True)
+            with sync_runs.step("Getting ready", "baseline rule references, search times, scoring points"):
+                try:
+                    result = db.normalize_baseline_rule_refs(client_id=client_id)
+                    if result.get("changed") or result.get("ambiguous"):
+                        logger.info("Baseline rule identity normalization: %s", result)
+                except Exception:
+                    logger.warning("Baseline rule identity normalization failed", exc_info=True)
 
-            # Recent search durations per rule, for the search-time median. Field mappings come from the
-            # per-SIEM field catalogue; ``force_mapping`` refreshes it instead of re-asking for every rule.
-            search_history = db.get_search_time_history()
-            scoring_weights = db.get_client_scoring(client_id)["weights"]
+                # Recent search durations per rule, for the search-time median. Field mappings come from the
+                # per-SIEM field catalogue; ``force_mapping`` refreshes it instead of re-asking for every rule.
+                search_history = db.get_search_time_history()
+                scoring_weights = db.get_client_scoring(client_id)["weights"]
             if force_mapping:
                 logger.info("[perf] Force mapping enabled — refreshing the field catalogue for every index pattern")
 
@@ -878,13 +1057,13 @@ def run_elastic_sync(client_id: str, force_mapping: bool = False, only_siem_id: 
             ]
             if not siems:
                 logger.warning(
-                    f"Per-client sync: client_id={client_id} maps to "
+                    f"Per-client sync: client {client_label(client_id)} maps to "
                     f"{len(client_scope)} SIEM(s), but none are active "
                     f"in siem_inventory — nothing to sync."
                 )
                 return 0
             logger.info(
-                f"Per-client sync: client_id={client_id} → "
+                f"Per-client sync: client {client_label(client_id)} → "
                 f"{len(siems)} SIEM(s), "
                 f"{sum(len(v) for v in client_scope.values())} "
                 f"(siem,space) pair(s)."
@@ -892,6 +1071,10 @@ def run_elastic_sync(client_id: str, force_mapping: bool = False, only_siem_id: 
 
             _t_fetch = _time.perf_counter()
             import pandas as _pd
+            from app.services import side_by_side
+            # What the sync asks Kibana and Elasticsearch that needs no other answer first is asked side by
+            # side (TIDE_SYNC_PARALLEL at once; 1 is one after another, as before). Closed in the finally below.
+            reads = side_by_side.Reads()
             frames = []
             # Track per-SIEM the spaces we attempted to sync, so the
             # subtractive-delete pass can be scoped per-SIEM. Two SIEMs
@@ -905,11 +1088,13 @@ def run_elastic_sync(client_id: str, force_mapping: bool = False, only_siem_id: 
             # outage, transient 5xx, network drop). Clean fetch ==
             # authoritative source of truth; partial fetch == preserve.
             siem_diagnostics: dict = {}
+            to_check: list = []     # each Elastic SIEM read, for the second stage's checks (_check_siem)
             for siem in siems:
                 if is_wazuh(siem):
                     if client_scope.get(siem["id"]):
-                        _fetch_wazuh(db, client_id, siem, sorted(client_scope[siem["id"]]), scoring_weights, frames,
-                                     siem_spaces_attempted, siem_spaces_synced, siem_diagnostics)
+                        with sync_runs.step(f"Wazuh: {siem.get('label')}", f"{len(client_scope[siem['id']])} destination(s)"):
+                            _fetch_wazuh(db, client_id, siem, sorted(client_scope[siem["id"]]), scoring_weights, frames,
+                                         siem_spaces_attempted, siem_spaces_synced, siem_diagnostics)
                     continue
                 # Re-read to get the encrypted/raw token (list_siem_inventory omits it)
                 full = db.get_siem_inventory_item(siem["id"]) or {}
@@ -951,15 +1136,26 @@ def run_elastic_sync(client_id: str, force_mapping: bool = False, only_siem_id: 
                     logger.info(f"Skipping SIEM '{siem.get('label')}' \u2014 missing url/token/spaces")
                     continue
                 siem_id = siem["id"]
-                spaces, slow = _reachable_spaces(db, elastic_helper, siem, kurl, token, spaces)
+                with sync_runs.step("Checking the spaces answer", f"{len(spaces)} space(s) of {siem.get('label')}"):
+                    spaces, slow = _reachable_spaces(db, elastic_helper, siem, kurl, token, spaces, reads)
                 if not spaces:
                     continue
                 # Which of Elastic's per-version builds of its rules this SIEM gets (Rule Health's
                 # Upstream column compares its rules with those).
-                try:
-                    db.record_siem_version(siem_id, elastic_helper.kibana_version(kurl, token))
-                except Exception:
-                    logger.warning("Could not read the Elastic version of SIEM '%s'", siem.get("label"), exc_info=True)
+                version = None
+                with sync_runs.step("Elastic version"):
+                    try:
+                        version = elastic_helper.kibana_version(kurl, token)
+                        db.record_siem_version(siem_id, version)
+                    except Exception:
+                        logger.warning("Could not read the Elastic version of SIEM '%s'", siem.get("label"), exc_info=True)
+                # A destination here that takes its colour from Kibana (#132) gets it again.
+                with sync_runs.step("Kibana space colours"):
+                    try:
+                        from app.services.space_resolver import refresh_kibana_colors
+                        refresh_kibana_colors(db, client_id, siem_id, kibana_url=kurl, api_token=token, version=version)
+                    except Exception:
+                        logger.warning("Could not read the space colours of SIEM '%s'", siem.get("label"), exc_info=True)
                 siem_spaces_attempted[siem_id] = set(spaces)
                 siem_search_history = {
                     (rid, sp): samples for (rid, sid, sp), samples in search_history.items() if sid == siem_id
@@ -969,9 +1165,13 @@ def run_elastic_sync(client_id: str, force_mapping: bool = False, only_siem_id: 
                     f"@ {kurl} spaces={spaces}"
                 )
                 try:
-                    from app.services.data_freshness import DataFreshness, FieldData, IngestDelay
+                    from app.services.data_freshness import DataFreshness, FieldData, IngestDelay, client_hours
                     from app.services.mapping_catalogue import MappingCatalogue
-                    freshness, field_data, delay = DataFreshness(db, siem_id), FieldData(db, siem_id), IngestDelay(db, siem_id)
+                    # The newest events only where a verdict could have changed since, unless forced. They,
+                    # the ingest delay and the fields with data are the checks' (``later``), after the save.
+                    freshness = DataFreshness(db, siem_id, hours_for=client_hours(db, client_id, siem_id), force=force_mapping)
+                    field_data, delay = FieldData(db, siem_id), IngestDelay(db, siem_id)
+                    later: list = []
                     siem_df = elastic_helper.fetch_detection_rules(
                         kibana_url=kurl,
                         api_key=token,
@@ -986,45 +1186,13 @@ def run_elastic_sync(client_id: str, force_mapping: bool = False, only_siem_id: 
                         freshness=freshness,
                         field_data=field_data,
                         ingest_delay=delay,
+                        reads=reads,
+                        later=later,
                     )
-                    # The newest event in each index pattern, whether recent events fill the fields rules
-                    # match on, and how late events arrive (Rule Monitoring): their last answers stand.
-                    for step, check in (("Newest events", freshness), ("Fields with data", field_data),
-                                        ("Ingest delay", delay)):
-                        if check.error:
-                            sync_runs.step_failed(step, check.error)
-                    # Each rule's alerts in each space read (Rule Monitoring): a key that can't read them
-                    # is reported on the destination, not as a failed sync.
-                    try:
-                        from app.services import rule_alerts
-                        read = {sp: elastic_helper.fetch_alert_counts(kurl, token, sp) for sp in spaces}
-                        with db.get_connection() as _conn:
-                            for sp, result in read.items():
-                                rule_alerts.store(_conn, siem_id, sp, result)
-                    except Exception as _exc:
-                        read = {}
-                        logger.warning("Could not count the alerts of SIEM '%s'", siem.get('label'), exc_info=True)
-                        sync_runs.step_failed("Alert counts", _exc)
-                    # What those alerts turned out to be (rule tuning): the space's closed cases, then each
-                    # alert's outcome by the client's mappings. Only where its alerts could be read; a key
-                    # without Cases read is reported on the destination, not as a failed sync.
-                    try:
-                        from app.services import rule_outcomes
-                        chosen = rule_outcomes.mapping(db, client_id)
-                        for sp in spaces:
-                            if not (read.get(sp) or {}).get("ok"):
-                                continue
-                            cases = elastic_helper.fetch_closed_cases(kurl, token, sp)
-                            found = elastic_helper.fetch_alert_outcomes(kurl, token, sp,
-                                                                        rule_outcomes.script_params(chosen, cases))
-                            with db.get_connection() as _conn:
-                                rule_outcomes.store(_conn, siem_id, sp, found, cases, chosen)
-                            if not found.get("ok"):
-                                sync_runs.step_failed("Alert outcomes", found.get("error") or "no answer")
-                    except Exception as _exc:
-                        logger.warning("Could not read the alert outcomes of SIEM '%s'", siem.get('label'), exc_info=True)
-                        sync_runs.step_failed("Alert outcomes", _exc)
-                    _read_exception_lists(db, client_id, siem, siem_id, spaces, siem_df, kurl, token)
+                    to_check.append({"siem": siem, "siem_id": siem_id, "kurl": kurl, "token": token, "spaces": spaces,
+                                     "rules": siem_df, "later": later,
+                                     "checks": (("Newest events", freshness), ("Fields with data", field_data),
+                                                ("Ingest delay", delay))})
                     # Pull per-space drift diagnostics so the subtractive
                     # passes below can be skipped for any (siem, space) where
                     # the fetch was incomplete (e.g. Kibana outage mid-sync).
@@ -1066,28 +1234,34 @@ def run_elastic_sync(client_id: str, force_mapping: bool = False, only_siem_id: 
                 # or a restore is finished before saving, which would otherwise add the rule as new and
                 # deprecate the old row; a move after, since linking needs the target's row.
                 from app.services import pending_actions
-                pending_actions.finish_for_sync(db, client_id, audit_records, "before_save")
-
-                count = db.save_audit_results(audit_records, client_id=client_id)
-                pending_actions.finish_for_sync(db, client_id, audit_records, "after_save")
-                try:
-                    db.record_search_time_samples([
-                        {**rec["search_sample"], "siem_id": rec.get("siem_id")}
-                        for rec in audit_records if isinstance(rec.get("search_sample"), dict)
-                    ])
-                except Exception as _exc:
-                    logger.warning("Failed to record rule search-time samples", exc_info=True)
-                    sync_runs.step_failed("Search times", _exc)
+                # Only the rules that are new or changed are written in full; the rest keep their JSON and get
+                # the values that change without them (database.save_audit_results).
+                written: list = []
+                with sync_runs.step("Saving rules", f"{len(audit_records)} rules") as _s:
+                    pending_actions.finish_for_sync(db, client_id, audit_records, "before_save")
+                    count = db.save_audit_results(audit_records, client_id=client_id, changed=written)
+                    pending_actions.finish_for_sync(db, client_id, audit_records, "after_save")
+                    _s["note"] = f"{len(audit_records)} rules, {len(written)} new or changed"
+                with sync_runs.step("Search times"):
+                    try:
+                        db.record_search_time_samples([
+                            {**rec["search_sample"], "siem_id": rec.get("siem_id")}
+                            for rec in audit_records if isinstance(rec.get("search_sample"), dict)
+                        ])
+                    except Exception as _exc:
+                        logger.warning("Failed to record rule search-time samples", exc_info=True)
+                        sync_runs.step_failed("Search times", _exc)
                 logger.info(f"[perf] save_audit_results completed in {(_time.perf_counter() - _t_save)*1000:.0f}ms")
                 logger.info(f"[perf] Total sync time: {(_time.perf_counter() - _t_start)*1000:.0f}ms")
-                
+
                 # Bootstrap lifecycle history for newly synced rules
-                try:
-                    db.bootstrap_rule_history_bulk(audit_records, client_id)
-                    logger.info("Bootstrapped rule lifecycle history from Elastic metadata")
-                except Exception as _exc:
-                    logger.warning(f"Failed to bootstrap rule history: {_exc!r}")
-                    sync_runs.step_failed("Rule history", _exc)
+                with sync_runs.step("Rule history"):
+                    try:
+                        db.bootstrap_rule_history_bulk(audit_records, client_id)
+                        logger.info("Bootstrapped rule lifecycle history from Elastic metadata")
+                    except Exception as _exc:
+                        logger.warning(f"Failed to bootstrap rule history: {_exc!r}")
+                        sync_runs.step_failed("Rule history", _exc)
                 
                 # --- Mirror-Kibana sync (drift-aware) ---
                 # For each (siem_id, space):
@@ -1101,10 +1275,11 @@ def run_elastic_sync(client_id: str, force_mapping: bool = False, only_siem_id: 
                 #       - Preserve existing rows, log WARN. Per Consideration 2
                 #         in the plan: a Kibana outage must not cascade into
                 #         row deletions on the TIDE side.
+                _t_step = _time.perf_counter()
                 for siem_id, attempted in siem_spaces_attempted.items():
                     diag = siem_diagnostics.get(siem_id, {}) or {}
                     synced = siem_spaces_synced.get(siem_id, set())
-                    siem_label = next(
+                    siem_name = next(
                         (s.get('label', '?') for s in siems if s.get('id') == siem_id),
                         '?',
                     )
@@ -1115,14 +1290,14 @@ def run_elastic_sync(client_id: str, force_mapping: bool = False, only_siem_id: 
                         # 1, etc.). Treat as incomplete — preserve.
                         if not space_diag:
                             logger.warning(
-                                f"WARN sync incomplete for SIEM '{siem_label}' "
+                                f"WARN sync incomplete for SIEM '{siem_name}' "
                                 f"(siem_id={siem_id}) space '{space}' — no "
                                 f"diagnostics returned; preserving existing rows."
                             )
                             continue
                         if not space_diag.get("complete"):
                             logger.warning(
-                                f"WARN sync incomplete for SIEM '{siem_label}' "
+                                f"WARN sync incomplete for SIEM '{siem_name}' "
                                 f"(siem_id={siem_id}) space '{space}' — "
                                 f"{space_diag.get('returned', space_diag.get('fetched', 0))}/"
                                 f"{space_diag.get('total', '?')} rules; "
@@ -1159,14 +1334,14 @@ def run_elastic_sync(client_id: str, force_mapping: bool = False, only_siem_id: 
                             )
                             if removed:
                                 logger.info(
-                                    f"Mirror sync: SIEM '{siem_label}' space "
+                                    f"Mirror sync: SIEM '{siem_name}' space "
                                     f"'{space}' removed {removed} orphan(s)."
                                 )
                         else:
                             # Confirmed empty by Kibana — retain rows for
                             # baseline traceability and mark them deprecated.
                             logger.info(
-                                f"Mirror sync: SIEM '{siem_label}' space "
+                                f"Mirror sync: SIEM '{siem_name}' space "
                                 f"'{space}' returned 0 rules (clean fetch); "
                                 f"marking TIDE rows deprecated for that (siem, space)."
                             )
@@ -1176,6 +1351,8 @@ def run_elastic_sync(client_id: str, force_mapping: bool = False, only_siem_id: 
                                 keep_rule_ids=set(),
                             )
                         _record_space_fetch(db, siem_id, space, space_diag)
+                sync_runs.timed("Rules Kibana no longer has", (_time.perf_counter() - _t_step) * 1000)
+                _t_step = _time.perf_counter()
 
                 # ── Orphan-mapping sweep ────────────────────────────────
                 # The mirror reconcile above only visits (siem_id, space)
@@ -1234,13 +1411,13 @@ def run_elastic_sync(client_id: str, force_mapping: bool = False, only_siem_id: 
                                 "WHERE siem_id = ? AND space = ?",
                                 [o_sid, o_sp],
                             )
-                            siem_label = next(
+                            siem_name = next(
                                 (s.get('label', '?') for s in siems if s.get('id') == o_sid),
                                 o_sid[:8] if o_sid else '?',
                             )
                             logger.info(
-                                f"Orphan sweep: client_id={client_id} removed "
-                                f"{before} rule(s) from siem='{siem_label}' "
+                                f"Orphan sweep: client {client_label(client_id)} removed "
+                                f"{before} rule(s) from siem='{siem_name}' "
                                 f"siem_id={o_sid} space='{o_sp}' — pair no longer "
                                 f"in client_siem_map. Baseline mappings to these "
                                 f"rule_ids are preserved (no FK cascade) and will "
@@ -1251,68 +1428,92 @@ def run_elastic_sync(client_id: str, force_mapping: bool = False, only_siem_id: 
                 except Exception as _orphan_exc:  # noqa: BLE001
                     # Never let the orphan sweep break the sync return path.
                     logger.error(
-                        f"Orphan sweep failed for client_id={client_id}: "
+                        f"Orphan sweep failed for client {client_label(client_id)}: "
                         f"{type(_orphan_exc).__name__}: {_orphan_exc}"
                     )
                     sync_runs.step_failed("Removing rules of unlinked destinations", _orphan_exc)
+                sync_runs.timed("Rules of unlinked destinations", (_time.perf_counter() - _t_step) * 1000)
 
                 # Score history of rules that are gone (removed above, or deleted/re-created in
                 # Kibana) can never be shown again: drop it rather than let the file grow.
-                try:
-                    pruned = db.prune_orphan_score_history()
-                    if pruned:
-                        logger.info(f"Removed {pruned} score-history row(s) of deleted rules for client_id={client_id}")
-                except Exception as _prune_exc:  # noqa: BLE001
-                    logger.error(f"Score-history prune failed for client_id={client_id}: {_prune_exc}")
-                    sync_runs.step_failed("Score history clean-up", _prune_exc)
+                with sync_runs.step("Score history clean-up"):
+                    try:
+                        pruned = db.prune_orphan_score_history()
+                        if pruned:
+                            logger.info(f"Removed {pruned} score-history row(s) of deleted rules for client {client_label(client_id)}")
+                    except Exception as _prune_exc:  # noqa: BLE001
+                        logger.error(f"Score-history prune failed for client {client_label(client_id)}: {_prune_exc}")
+                        sync_runs.step_failed("Score history clean-up", _prune_exc)
 
                 # Rules seen for the first time: note the Elastic or Sigma rule each came from.
                 from app.services import rule_origins
-                matched = rule_origins.backfill_tenant(db, client_id)
+                with sync_runs.step("Rule origins") as _s:
+                    matched = rule_origins.backfill_tenant(db, client_id)
+                    _s["note"] = f"{matched} matched" if matched else ""
                 if matched:
-                    logger.info(f"Matched {matched} rule(s) to their Elastic or Sigma origin for client_id={client_id}")
+                    logger.info(f"Matched {matched} rule(s) to their Elastic or Sigma origin for client {client_label(client_id)}")
+
+                # ── The first stage ends: the rules are as Kibana has them, and Rule Health shows them now.
+                # The second stage checks them (Rule Monitoring and Rule Tuning): Elasticsearch's data,
+                # the alerts, the exception lists, GitLab and Elastic's validator. Still this one run.
+                _rules_ms = (_time.perf_counter() - _t_start) * 1000
+                logger.info(f"[perf] Rules up to date in {_rules_ms:.0f}ms; checking them")
+                sync_runs.timed("Rules up to date", _rules_ms, f"{count} rules; the checks follow")
+                if on_rules is not None:
+                    try:
+                        on_rules(count)
+                    except Exception:  # noqa: BLE001 - only what the person watching is told
+                        logger.warning("Could not say the rules are up to date", exc_info=True)
+                for checking in to_check:
+                    _check_siem(db, client_id, checking, reads)
 
                 # The client's GitLab backup project, for the destinations this sync covered: before
                 # Rule Monitoring's refresh, so a backup file put back to Kibana's version shows now.
                 synced_scopes = {(sid, sp) for sid, sps in client_scope.items() for sp in sps}
-                try:
-                    from app.services import gitlab_backup
-                    backed = gitlab_backup.after_sync(db, client_id, synced_scopes)
-                    if backed and backed["status"] == "failed":
-                        sync_runs.step_failed("Backing up rules to GitLab", backed["message"])
-                    elif backed:
-                        logger.info(f"GitLab backup for client_id={client_id}: "
-                                    f"{' '.join([backed['message'], *(backed.get('notes') or [])])}")
-                except Exception as _backup_exc:  # noqa: BLE001 - the sync carries on
-                    logger.error(f"GitLab backup failed for client_id={client_id}: {_backup_exc}")
-                    sync_runs.step_failed("Backing up rules to GitLab", _backup_exc)
+                with sync_runs.step("GitLab backup"):
+                    try:
+                        from app.services import gitlab_backup
+                        backed = gitlab_backup.after_sync(db, client_id, synced_scopes)
+                        if backed and backed["status"] == "failed":
+                            sync_runs.step_failed("Backing up rules to GitLab", backed["message"])
+                        elif backed:
+                            logger.info(f"GitLab backup for client {client_label(client_id)}: "
+                                        f"{' '.join([backed['message'], *(backed.get('notes') or [])])}")
+                    except Exception as _backup_exc:  # noqa: BLE001 - the sync carries on
+                        logger.error(f"GitLab backup failed for client {client_label(client_id)}: {_backup_exc}")
+                        sync_runs.step_failed("Backing up rules to GitLab", _backup_exc)
 
                 # The GitLab issues raised from Rule Monitoring and still shown there: their state now.
                 # Quiet when GitLab doesn't answer; they keep what TIDE had.
-                try:
-                    from app.services import gitlab_issues
-                    gitlab_issues.after_sync(db, client_id)
-                except Exception:  # noqa: BLE001 - the sync carries on
-                    logger.warning(f"GitLab issues not refreshed for client_id={client_id}", exc_info=True)
+                with sync_runs.step("GitLab issues"):
+                    try:
+                        from app.services import gitlab_issues
+                        gitlab_issues.after_sync(db, client_id)
+                    except Exception:  # noqa: BLE001 - the sync carries on
+                        logger.warning(f"GitLab issues not refreshed for client {client_label(client_id)}", exc_info=True)
 
                 # Elastic's own validator on the custom rules whose query, indexes or fields changed (#7).
-                try:
-                    from app.services import elastic_validator
-                    elastic_ids = {s["id"] for s in siems if is_elastic(s)}
-                    checked = elastic_validator.check_synced(
-                        db, client_id, {(sid, sp) for sid, sp in synced_scopes if sid in elastic_ids})
-                    if checked["checked"]:
-                        logger.info(f"Elastic's validator checked {checked['checked']} of {checked['rules']} custom "
-                                    f"rules for client_id={client_id}: {checked['problems']} problems")
-                except Exception as _elastic_exc:  # noqa: BLE001 - the sync carries on
-                    logger.warning(f"Elastic's validator didn't run for client_id={client_id}", exc_info=True)
-                    sync_runs.step_failed("Elastic's validation", _elastic_exc)
+                with sync_runs.step("Elastic's validator") as _s:
+                    try:
+                        from app.services import elastic_validator
+                        elastic_ids = {s["id"] for s in siems if is_elastic(s)}
+                        checked = elastic_validator.check_synced(
+                            db, client_id, {(sid, sp) for sid, sp in synced_scopes if sid in elastic_ids})
+                        _s["note"] = f"{checked['checked']} of {checked['rules']} custom rules checked"
+                        if checked["checked"]:
+                            logger.info(f"Elastic's validator checked {checked['checked']} of {checked['rules']} custom "
+                                        f"rules for client {client_label(client_id)}: {checked['problems']} problems")
+                    except Exception as _elastic_exc:  # noqa: BLE001 - the sync carries on
+                        logger.warning(f"Elastic's validator didn't run for client {client_label(client_id)}", exc_info=True)
+                        sync_runs.step_failed("Elastic's validation", _elastic_exc)
 
                 # What needs action in the destinations this sync covered (Rule Monitoring).
                 from app.services import rule_issues
-                rule_issues.refresh_tenant(db, client_id, scopes=synced_scopes)
+                with sync_runs.step("Rule Monitoring") as _s:
+                    found = rule_issues.refresh_tenant(db, client_id, scopes=synced_scopes)
+                    _s["note"] = f"{found['open']} open findings" if found else ""
 
-                logger.info(f"Synced {count} rules from {len(siems)} SIEM(s) into tenant DB for client_id={client_id}")
+                logger.info(f"Synced {count} rules from {len(siems)} SIEM(s) into tenant DB for client {client_label(client_id)}")
                 return count
             else:
                 # No rules returned from Elastic — this is likely a connectivity or auth issue.
@@ -1321,6 +1522,8 @@ def run_elastic_sync(client_id: str, force_mapping: bool = False, only_siem_id: 
                                "Check each SIEM's settings and its destinations in the Management page.")
                 return 0
         finally:
+            if reads is not None:
+                reads.close()       # waits for a read still being made; drops any not yet started
             os.chdir(original_cwd)
             # Restore the previous tenant DB context (None unless this sync
             # was nested inside an existing tenant scope). Always runs even
@@ -1340,13 +1543,15 @@ def run_elastic_sync(client_id: str, force_mapping: bool = False, only_siem_id: 
 
 
 async def trigger_sync(client_id: str, force_mapping: bool = False, only_siem_id: str | None = None,
-                       only_space: str | None = None, run_id: str | None = None):
+                       only_space: str | None = None, run_id: str | None = None, on_turn=None, on_rules=None):
     """Async wrapper around :func:`run_elastic_sync`.
 
     ``client_id`` is **required** (per-tenant since 4.1.13). Runs the sync
     in a thread pool so the FastAPI event loop stays responsive.
     ``only_siem_id``/``only_space``: see :func:`run_elastic_sync`. ``run_id`` (the run's id in
-    sync_history) is stamped on every log line the sync writes on its worker thread.
+    sync_history) is stamped on every log line the sync writes on its worker thread. ``on_turn`` is
+    called if the sync had to wait for another of its client and its turn has now come (``sync_gate``);
+    ``on_rules(count)`` once its rules are up to date and its checks begin.
     """
     if not client_id:
         raise ValueError(
@@ -1358,7 +1563,8 @@ async def trigger_sync(client_id: str, force_mapping: bool = False, only_siem_id
     from app.services.log_context import run_context
 
     def _run():
-        with run_context(run_id or "-", client_id):
+        from app.services import sync_gate
+        with run_context(run_id or "-", client_id), sync_gate.telling(on_turn):
             return run_elastic_sync(client_id=client_id, force_mapping=force_mapping,
-                                    only_siem_id=only_siem_id, only_space=only_space)
+                                    only_siem_id=only_siem_id, only_space=only_space, on_rules=on_rules)
     return await loop.run_in_executor(None, _run)

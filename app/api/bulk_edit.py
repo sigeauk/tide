@@ -24,6 +24,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from app.api.deps import ActiveClient, DbDep, RequireUser
 from app.models.rules import RuleFilters
 from app.services.database import validation_key
+from app.log import rule_label, client_label
 
 logger = logging.getLogger(__name__)
 
@@ -47,7 +48,20 @@ ACTIONS = {
     "mark_tuned": "Mark as tuned",
 }
 TUNING_ACTIONS = {"record_outcome", "mark_tuned"}
-NO_TUNING = "Recording outcomes and marking rules as tuned needs write access to Rule Tuning."
+# Which group's Write each action needs (#133; AuthMiddleware leaves bulk edit to these): raising issues
+# is tuning, as recording outcomes is; every other action changes the rules.
+NO_ACCESS = {"tuning": "Raising issues, recording outcomes and marking rules as tuned need write access to Rule Tuning.",
+             "rules": "Changing rules needs write access to Detection rules."}
+
+
+def needs(action: str) -> str:
+    return "tuning" if action in TUNING_ACTIONS or action == "raise_issue" else "rules"
+
+
+def refusal(user, action: str) -> str:
+    """Why ``user`` may not run ``action``, or "" when they may."""
+    group = needs(action)
+    return NO_ACCESS[group] if user and not user.can_write(group) else ""
 MAX_ITEMS = 2000
 MAX_ISSUES = 50          # issues one Raise issue run may raise, so a Select all can't flood a project
 MAX_TUNING = 500         # rules one Record outcome or Mark as tuned run may change
@@ -237,8 +251,8 @@ def bulk_edit_dialog(
         return _render(request, "components/bulk_edit_dialog.html", {"job": job})
     parsed = _parse_items(items)
     ctx: Dict[str, Any] = {"action": action, "label": ACTIONS[action], "total": len(parsed), "skipped": 0}
-    if action in TUNING_ACTIONS and user and not user.can_write("page:rule_tuning"):
-        ctx["error"] = NO_TUNING
+    if refusal(user, action):
+        ctx["error"] = refusal(user, action)
     elif len(parsed) > MAX_ITEMS or (action in TUNING_ACTIONS and len(parsed) > MAX_TUNING):
         most = MAX_TUNING if action in TUNING_ACTIONS else MAX_ITEMS
         ctx["error"] = f"That is {len(parsed)} rules. {ACTIONS[action]} handles up to {most} at a time; narrow the filters first."
@@ -283,7 +297,7 @@ def bulk_edit_dialog(
     return _render(request, "components/bulk_edit_dialog.html", ctx)
 
 
-def _set_enabled_locally(db, rule_id: str, siem_id: str, space: str, enabled: bool) -> None:
+def _set_enabled_locally(db, rule_id: str, siem_id: str, space: str, enabled: bool, name: str = "") -> None:
     """Reflect an enable/disable in the tenant cache so the grid is right before the next sync."""
     try:
         with db.get_connection() as conn:
@@ -292,7 +306,7 @@ def _set_enabled_locally(db, rule_id: str, siem_id: str, space: str, enabled: bo
                 [1 if enabled else 0, rule_id, siem_id, space],
             )
     except Exception as exc:  # the next sync corrects it
-        logger.warning("bulk edit: local enabled flag not updated for %s: %s", rule_id, exc)
+        logger.warning("bulk edit: local enabled flag not updated for rule %s: %s", rule_label(name, rule_id), exc)
 
 
 def _apply_one(db, action: str, user_id: str, username: str, client_id: str,
@@ -365,7 +379,7 @@ def _apply_one(db, action: str, user_id: str, username: str, client_id: str,
                     actor_user_id=user_id, actor_name=username, detail={"message": reason, "reason": reason},
                 )
             except Exception:
-                logger.exception("bulk edit: validation history not written for %s", rule_id)
+                logger.exception("bulk edit: validation history not written for rule %s", rule_label(rule.name, rule_id))
         return 200, "Validated.", rule.name
 
     if action == "sync":
@@ -429,7 +443,7 @@ def _apply_one(db, action: str, user_id: str, username: str, client_id: str,
                      on_recreated=db.kibana_recreate_hook(client_id, rule_id, siem_id, space, username, user_id))
     if not ok:
         return 400, str(message), rule.name
-    _set_enabled_locally(db, rule_id, siem_id, space, turn_on)
+    _set_enabled_locally(db, rule_id, siem_id, space, turn_on, rule.name)
     db.record_rule_history(
         rule_id=rule_id, siem_id=siem_id, space=space, client_id=client_id,
         action="enabled" if turn_on else "disabled",
@@ -617,15 +631,12 @@ async def bulk_edit_start(
     parsed = _parse_items(items)
     if not parsed or len(parsed) > MAX_ITEMS:
         return HTMLResponse('<div class="toast toast-danger">Nothing valid to run.</div>', status_code=400)
-    why = _eligibility(action, len(parsed))
+    why = refusal(user, action) or _eligibility(action, len(parsed))
     parsed = _without_wazuh(db, action, parsed)
     if not why and not parsed:
         why = ALL_WAZUH
-    if not why and action in TUNING_ACTIONS:
-        if user and not user.can_write("page:rule_tuning"):
-            why = NO_TUNING
-        elif len(parsed) > MAX_TUNING:
-            why = f"{ACTIONS[action]} handles up to {MAX_TUNING} rules at a time."
+    if not why and action in TUNING_ACTIONS and len(parsed) > MAX_TUNING:
+        why = f"{ACTIONS[action]} handles up to {MAX_TUNING} rules at a time."
     if why:
         return HTMLResponse(f'<div class="toast toast-danger">{escape(why)}</div>', status_code=400)
 
@@ -676,7 +687,7 @@ async def bulk_edit_start(
         _run_job(job, db, user.id, username, client_id, action, parsed, opts),
         context=contextvars.copy_context(),
     )
-    logger.info("Bulk %s started client_id=%s rules=%d opts=%s by %s", action, client_id, len(parsed), opts, username)
+    logger.info("Bulk %s started for client %s rules=%d opts=%s by %s", action, client_label(client_id), len(parsed), opts, username)
     return _render(request, "components/bulk_edit_status.html", {"job": job})
 
 
@@ -690,9 +701,9 @@ def bulk_edit_status(request: Request, user: RequireUser, client_id: ActiveClien
 
 @router.post("/cancel", response_class=HTMLResponse)
 def bulk_edit_cancel(request: Request, user: RequireUser, client_id: ActiveClient):
-    """Stop after the rule currently being processed."""
+    """Stop after the rule currently being processed: for who may run its action."""
     job = _EDIT_JOBS.get(client_id)
-    if job and job["state"] == "running":
+    if job and job["state"] == "running" and not refusal(user, job.get("action") or ""):
         job["cancel"] = True
     return _render(request, "components/bulk_edit_status.html", {"job": job or {
         "state": "done", "label": "Bulk edit", "action": "", "total": 0, "done": 0, "ok": 0, "failed": 0,

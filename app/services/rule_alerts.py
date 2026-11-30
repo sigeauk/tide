@@ -15,6 +15,9 @@ import logging
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+from app.services import many_rows
+from app.services.rule_facts import object_id_sql, ready
+
 logger = logging.getLogger(__name__)
 
 COUNTS_DDL = """
@@ -99,9 +102,8 @@ def store(conn, siem_id: str, space: str, result: Dict[str, Any], now: Optional[
             key = (uuid, day, status if status in STATUSES else "open")
             merged.setdefault(key, [rule_id or None, 0])[1] += int(n)
     conn.execute("DELETE FROM rule_alert_counts WHERE siem_id = ? AND space = ?", [siem_id, space])
-    if merged:
-        conn.executemany("INSERT INTO rule_alert_counts VALUES (?, ?, ?, ?, ?, ?, ?)",
-                         [[siem_id, space, uuid, rid, day, status, n] for (uuid, day, status), (rid, n) in merged.items()])
+    many_rows.insert(conn, "INSERT INTO rule_alert_counts",
+                     [[siem_id, space, uuid, rid, day, status, n] for (uuid, day, status), (rid, n) in merged.items()])
     return sum(n for _rid, n in merged.values())
 
 
@@ -158,10 +160,11 @@ def per_rule(conn, keys: Iterable[Tuple[str, str, str]], days: int = 7,
     if not keys or "rule_alert_counts" not in _tables(conn):
         return {}
     since = (until or today()) - timedelta(days=days - 1)
+    ready(conn)
     rows = conn.execute(
         "SELECT d.rule_id, d.siem_id, d.space, sum(c.alerts) FROM detection_rules d "
         "JOIN rule_alert_counts c ON c.siem_id = d.siem_id AND c.space = d.space "
-        "AND c.rule_uuid = json_extract_string(d.raw_data, '$.id') WHERE c.day >= ? AND EXISTS (SELECT 1 FROM "
+        f"AND c.rule_uuid = {object_id_sql('d')} WHERE c.day >= ? AND EXISTS (SELECT 1 FROM "
         "(SELECT unnest(?::VARCHAR[]) AS k, unnest(?::VARCHAR[]) AS s, unnest(?::VARCHAR[]) AS sp) x "
         "WHERE x.k = d.rule_id AND x.s = d.siem_id AND x.sp = d.space) GROUP BY 1, 2, 3",
         [since, [k[0] for k in keys], [k[1] for k in keys], [k[2] for k in keys]]).fetchall()

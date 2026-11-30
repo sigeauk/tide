@@ -1,0 +1,15 @@
+{#
+  Manage users › Assign user's role boxes (partials/client_users.html), drawn again for the user picked
+  (api.management.assign_user_roles): the starting role Keycloak's Role mapping gives them ticked, else
+  Analyst; also Edit roles' (components/client_user_roles.html). Context: client, all_roles, checked (role
+  names), may_support (only a super admin grants Support and Sim Admin), box_id (else assign-roles-<client>).
+#}
+<div class="client-roles" id="{{ box_id if box_id is defined and box_id else 'assign-roles-' ~ client.id }}">
+{% for r in all_roles %}
+{% set locked = r.name in ('SUPPORT', 'SIM_ADMIN') and not may_support %}
+<label class="role-checkbox client-role-box"
+       title="{{ ('Only a super admin can grant or remove ' ~ (r.name | replace('_', ' ') | title)) if locked else (r.description or r.name) }}">
+    <input type="checkbox" name="roles" value="{{ r.name }}"{% if r.name in checked %} checked{% endif %}{% if locked %} disabled{% endif %}> {{ r.name | replace('_', ' ') | title }}
+</label>
+{% endfor %}
+</div>

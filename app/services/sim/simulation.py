@@ -2,14 +2,17 @@
 players they choose, from start to end.
 
 Start (start()): on an Elastic SIEM in TIDE's inventory (the client needn't have it as a destination),
-TIDE makes the space sim-<id>, its data view and index template, then sets up the scenarios chosen
+under the index prefix the Sim Admin chose (replay.DEFAULT_PREFIX unless they changed it; a simulation
+from before it could be chosen has replay.LEGACY_PREFIX) and namespace (sim<id> unless they chose one
+the SIEM has nothing under), TIDE makes the space sim-<id> (named as they chose, else after its
+scenarios), its data view and index template on <prefix>-*-<namespace>, then sets up the scenarios chosen
 and queues their replays, one after the other, in a thread the start begins; the pages read its
 progress. It may start with no players: add_players() adds them while it runs.
 
 A scenario's parts (Parts): what adding it does, as the Sim Admin ticks it. Make its rules (rules.py)
 in the space; set it up in the client's TIDE (client.py: the space linked to the client as a
 destination and synced, its baseline, systems and threat actor, its rules mapped); show its questions
-to the players; replay its logs into the namespace sim<id> (replay.py). add_scenario() adds another
+to the players; replay its logs into its namespace (replay.py). add_scenario() adds another
 while it runs; add_parts() does later what wasn't done. A rule two scenarios share is made once.
 
 Replays (replay_scenario()): each sends one scenario's logs, stamped as they are sent, as that
@@ -63,7 +66,7 @@ DDL = (
         id          VARCHAR PRIMARY KEY,
         siem_id     VARCHAR NOT NULL,
         space       VARCHAR NOT NULL,      -- its own Kibana space on siem_id, linked to the client while it runs
-        namespace   VARCHAR NOT NULL,      -- its data streams: logs-*-<namespace>
+        namespace   VARCHAR NOT NULL,      -- its data streams: <index_prefix>-*-<namespace> (index_prefix: COLUMNS_ADDED)
         scenarios   VARCHAR NOT NULL,      -- JSON: the scenario ids, in the order they were added
         noise       VARCHAR NOT NULL,      -- the first scenarios' noise level and speed
         speed       DOUBLE NOT NULL,
@@ -165,7 +168,7 @@ DDL = (
 )
 # Columns added to tables a simulation made before they had them.
 COLUMNS_ADDED = (("simulation_players", "added_by", "VARCHAR"), ("simulation_players", "added_at", "TIMESTAMP"),
-                 ("simulation_objects", "scenario", "VARCHAR"))
+                 ("simulation_objects", "scenario", "VARCHAR"), ("simulations", "index_prefix", "VARCHAR"))
 TABLES = ("simulations", "simulation_players", "simulation_answers", "simulation_solves", "simulation_hints",
           "simulation_rules", "simulation_objects", "simulation_parts", "simulation_replays")
 
@@ -174,14 +177,19 @@ class SimError(ValueError):
     """A simulation that can't be started, answered or ended as asked; the message says why."""
 
 
+_ENSURE = threading.Lock()       # two requests adding a column at once conflict ("Catalog write-write conflict")
+
+
 def ensure(conn) -> None:
-    for ddl in DDL:
-        conn.execute(ddl)
-    have = set(conn.execute("SELECT table_name, column_name FROM duckdb_columns() WHERE database_name = current_database() "
-                            "AND schema_name = 'main' AND table_name IN ('simulation_players', 'simulation_objects')").fetchall())
-    for table, column, kind in COLUMNS_ADDED:
-        if (table, column) not in have:
-            conn.execute(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {column} {kind}")   # nosec B608 # COLUMNS_ADDED is fixed
+    with _ENSURE:
+        for ddl in DDL:
+            conn.execute(ddl)
+        have = set(conn.execute("SELECT table_name, column_name FROM duckdb_columns() WHERE database_name = current_database() "
+                                "AND schema_name = 'main' AND table_name IN ('simulations', 'simulation_players', "
+                                "'simulation_objects')").fetchall())
+        for table, column, kind in COLUMNS_ADDED:
+            if (table, column) not in have:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {column} {kind}")   # nosec B608 # COLUMNS_ADDED is fixed
 
 
 class TenantStore:
@@ -198,10 +206,10 @@ class TenantStore:
             yield conn
 
     # The simulation in the client's TIDE (client.py). A test's store stands in for these.
-    def set_up_client(self, sim_id: str, siem_id: str, space: str, namespace: str, scenario: packs.Scenario,
+    def set_up_client(self, sim_id: str, siem_id: str, space: str, index_pattern: str, scenario: packs.Scenario,
                       actor: Optional[str], *, rules: bool, tide: bool, made: set, in_space: set) -> None:
         from app.services.sim import client
-        client.set_up(self, sim_id, siem_id, space, namespace, scenario, actor, rules=rules, tide=tide, made=made,
+        client.set_up(self, sim_id, siem_id, space, index_pattern, scenario, actor, rules=rules, tide=tide, made=made,
                       in_space=in_space)
 
     def resync_client(self, sim_id: str) -> None:
@@ -391,11 +399,24 @@ def _replayable(scenarios: list[packs.Scenario], noise: str, speed: float) -> No
 
 def start(store, siem: Siem, scenario_ids: list[str], noise: str, speed: float,
           players: list[tuple[str, str]], by: str, max_eps: float = replay.MAX_EPS,
-          actor: Optional[str] = None, parts: Parts = Parts()) -> str:
+          actor: Optional[str] = None, parts: Parts = Parts(), prefix: str = replay.DEFAULT_PREFIX,
+          space_name: str = "", namespace: str = "", sim_id: str = "") -> str:
     """Start a simulation: checks what was asked, records it, and begins its set-up in a thread: its
     space, then each scenario with ``parts``, then their replays, one after the other. Returns its id.
     ``by`` is the Sim Admin's name as shown; ``actor`` their username, for TIDE's history of what the
-    simulation sets up in the client. Players may be none: add_players() adds them while it runs."""
+    simulation sets up in the client. Players may be none: add_players() adds them while it runs.
+    ``prefix`` and ``namespace``: its data streams' names, <prefix>-<dataset>-<namespace> (sim<id> unless
+    given); ``space_name``: its Kibana space's name ("Simulation: " and its scenarios unless given; the
+    space's id is sim-<id> either way); ``sim_id``: the id its start form offered (so its namespace there
+    is its own), else a new one. A namespace the SIEM already has data or a template under, or that
+    another simulation's data still uses, is refused: cleaning up deletes what is there."""
+    try:
+        replay.check_prefix(prefix)
+    except ValueError as exc:
+        raise SimError(f"{exc}.") from None
+    namespace = (namespace or "").strip()
+    if namespace and not replay.NAMESPACE_RX.fullmatch(namespace):
+        raise SimError(f"'{namespace}' can't be a namespace: it is lower-case letters, digits and _ (no -), up to 40.")
     if not scenario_ids:
         raise SimError("Pick at least one scenario.")
     scenarios = _scenarios(scenario_ids)
@@ -405,12 +426,15 @@ def start(store, siem: Siem, scenario_ids: list[str], noise: str, speed: float,
         _replayable(scenarios, noise, speed)
     players = list(dict(players).items())
     _busy_elsewhere(siem)
-    sim_id = uuid.uuid4().hex[:8]
-    space, namespace, now = f"sim-{sim_id}", f"sim{sim_id}", _now()
+    if not (re.fullmatch(r"[0-9a-f]{8}", sim_id or "") and get(store, sim_id) is None):
+        sim_id = uuid.uuid4().hex[:8]
+    space, namespace, now = f"sim-{sim_id}", namespace or f"sim{sim_id}", _now()
+    _namespace_free(store, siem, prefix, namespace)
+    space_name = " ".join((space_name or "").split())[:1024]
     with store.connect() as conn:
-        conn.execute("INSERT INTO simulations (id, siem_id, space, namespace, scenarios, noise, speed, state, "
-                     "created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'setting_up', ?, ?)",
-                     [sim_id, siem.id, space, namespace, json.dumps([sc.id for sc in scenarios]), noise,
+        conn.execute("INSERT INTO simulations (id, siem_id, space, namespace, index_prefix, scenarios, noise, speed, "
+                     "state, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'setting_up', ?, ?)",
+                     [sim_id, siem.id, space, namespace, prefix, json.dumps([sc.id for sc in scenarios]), noise,
                       float(speed), by, now])
         conn.executemany("INSERT INTO simulation_parts (sim_id, scenario, logs, rules, tide, questions, state, "
                          "added_by, added_at) VALUES (?, ?, ?, ?, ?, ?, 'setting_up', ?, ?)",
@@ -419,28 +443,48 @@ def start(store, siem: Siem, scenario_ids: list[str], noise: str, speed: float,
         if players:
             conn.executemany("INSERT INTO simulation_players (sim_id, user_id, name, added_by, added_at) "
                              "VALUES (?, ?, ?, ?, ?)", [[sim_id, uid, name, by, now] for uid, name in players])
-    _spawn(sim_id, siem, _run, store, siem, sim_id, scenarios, parts, noise, float(speed), float(max_eps), by, actor)
+    _spawn(sim_id, siem, _run, store, siem, sim_id, scenarios, parts, noise, float(speed), float(max_eps), by, actor,
+           space_name)
     return sim_id
 
 
-def _run(store, siem: Siem, sim_id: str, scenarios: list[packs.Scenario], parts: Parts, noise: str,
-         speed: float, max_eps: float, by: str, actor: Optional[str] = None) -> None:
-    space, namespace = f"sim-{sim_id}", f"sim{sim_id}"
+def _namespace_free(store, siem: Siem, prefix: str, namespace: str) -> None:
+    """A SimError unless a new simulation can have its data under ``prefix`` and ``namespace``: no other
+    simulation of the client has its data there still, and the SIEM has nothing there (replay.taken)."""
+    pattern = replay.streams(prefix, namespace)
+    for other in list_all(store):
+        if other["namespace"] == namespace and cleanup_status(other, client.objects(store, other["id"]))["data"] not in ("done", "none"):
+            raise SimError(f"Simulation {other['id']} has its data under the namespace {namespace} until its logs are "
+                           f"cleaned up: choose another namespace.")
     try:
+        found = replay.taken(siem.es(), prefix, namespace)
+    except replay.ElasticError as exc:
+        raise SimError(f"Could not check {siem.label} for data under {pattern}: {exc}") from None
+    if found:
+        listed = ", ".join(found[:3]) + (f" and {len(found) - 3} more" if len(found) > 3 else "")
+        raise SimError(f"{siem.label} already has {listed} under {pattern}: choose another namespace, as cleaning the "
+                       f"simulation up deletes its data and template there.")
+
+
+def _run(store, siem: Siem, sim_id: str, scenarios: list[packs.Scenario], parts: Parts, noise: str,
+         speed: float, max_eps: float, by: str, actor: Optional[str] = None, space_name: str = "") -> None:
+    try:
+        sim = get(store, sim_id)
+        space, namespace, prefix = sim["space"], sim["namespace"], sim["index_prefix"]
         kb, es = siem.kibana(), siem.es()
         if kb.space_exists(space):
             raise SimError(f"{siem.label} already has a space {space}.")
         titles = ", ".join(sc.label for sc in scenarios)
-        kb.create_space(space, f"Simulation: {titles}"[:1024],
+        kb.create_space(space, (space_name or f"Simulation: {titles}")[:1024],
                         f"Made by TIDE for simulation {sim_id}, and deleted when it is cleaned up.")
         client.made_on_siem(store, sim_id, client.SIEM_SPACE, space)
-        replay.install_template(es, namespace=namespace)
+        replay.install_template(es, namespace=namespace, prefix=prefix)
         client.made_on_siem(store, sim_id, client.SIEM_DATA, namespace)
         # The data streams first, empty, so the data view has their fields (@timestamp) from the start:
         # made on a pattern that matched nothing, Discover would show no histogram until reloaded.
         if parts.logs:
-            replay.make_streams(es, replay.plan(scenarios, noise), namespace)
-        kb.create_data_view(space, f"logs-*-{namespace}", "Simulation logs")
+            replay.make_streams(es, replay.plan(scenarios, noise), namespace, prefix)
+        kb.create_data_view(space, sim["index_pattern"], "Simulation logs")
         for sc in scenarios:
             if _ending(sim_id):
                 return                                     # ended while it was setting up
@@ -472,7 +516,7 @@ def _set_up(store, siem: Siem, sim_id: str, sc: packs.Scenario, make_rules: bool
             if make_rules or tide:
                 in_space = {r["rule_id"] for r in rule_results(store, sim_id) if r["state"] == "created"}
                 try:
-                    store.set_up_client(sim_id, siem.id, sim["space"], sim["namespace"], sc, actor,
+                    store.set_up_client(sim_id, siem.id, sim["space"], sim["index_pattern"], sc, actor,
                                         rules=make_rules, tide=tide, made=made, in_space=in_space)
                 except Exception:  # noqa: BLE001 - its own problems are recorded; the exercise goes on in Kibana
                     logger.exception("Simulation %s: could not set %s up in the client's TIDE", sim_id, sc.id)
@@ -498,7 +542,7 @@ def _make_rules(store, siem: Siem, sim: dict, sc: packs.Scenario) -> set:
         held.add(spec.kibana_id)
         state, note = "created", None
         try:
-            kb.create_rule(sim["space"], rules.body(spec, sim["namespace"]))
+            kb.create_rule(sim["space"], rules.body(spec, sim["namespace"], sim["index_prefix"]))
         except replay.ElasticError as exc:
             if exc.status != 409:                          # 409: it is in the space already
                 state, note = "failed", str(exc)[:500]
@@ -684,9 +728,9 @@ def _replay(store, siem: Siem, sim_id: str, r: dict, max_eps: float) -> None:
         sim = get(store, sim_id)
         es = siem.es()
         segments = replay.plan([packs.scenario(r["scenario"])], r["noise"])
-        replay.make_streams(es, segments, sim["namespace"])
-        rp = replay.Replay(es, segments, namespace=sim["namespace"], speed=r["speed"], max_eps=max_eps, loop=r["pass"],
-                           on_progress=lambda s: _progress(store, sim_id, n, r["pass"], s))
+        replay.make_streams(es, segments, sim["namespace"], sim["index_prefix"])
+        rp = replay.Replay(es, segments, namespace=sim["namespace"], prefix=sim["index_prefix"], speed=r["speed"],
+                           max_eps=max_eps, loop=r["pass"], on_progress=lambda s: _progress(store, sim_id, n, r["pass"], s))
         if not _register(sim_id, n, rp):
             _set_replay(store, sim_id, n, state=CANCELLED, finished_at=_now())    # ended before it began
             return
@@ -829,7 +873,7 @@ def _clean(store, siem: Siem, sim: dict, actor: Optional[str] = None, todo: tupl
             steps.append(("destination", lambda: from_tide({client.DESTINATION})))
         steps += [("space", lambda: kb.delete_space(space) or space), ("alerts", lambda: kibana.remove_alerts(es, space))]
     if "data" in todo:
-        steps.append(("data", lambda: replay.remove_data(es, namespace)))
+        steps.append(("data", lambda: replay.remove_data(es, namespace, sim["index_prefix"])))
     blocked = ""
     for name, step in steps:
         if blocked and name in ("space", "alerts"):
@@ -905,7 +949,7 @@ def save_searches(siem: Siem, sim: dict, scenario: str, n: int, title: str, sear
     kb = siem.kibana()
     view_id = ""
     if any(lang == "kql" for lang, _ in searches):
-        view_id = kb.data_view_id(sim["space"], f"logs-*-{sim['namespace']}")
+        view_id = kb.data_view_id(sim["space"], sim["index_pattern"])
         if not view_id:
             raise SimError("its space has no Simulation logs data view.")
     return [(attributes["title"], kb.save_search(sim["space"], object_id, attributes, references))
@@ -914,8 +958,8 @@ def save_searches(siem: Siem, sim: dict, scenario: str, n: int, title: str, sear
 
 # ── Reading ────────────────────────────────────────────────────────────────────────────────────
 
-COLUMNS = ("id", "siem_id", "space", "namespace", "scenarios", "noise", "speed", "state", "error", "progress",
-           "cleanup", "created_by", "created_at", "replayed_at", "ended_by", "ended_at")
+COLUMNS = ("id", "siem_id", "space", "namespace", "index_prefix", "scenarios", "noise", "speed", "state", "error",
+           "progress", "cleanup", "created_by", "created_at", "replayed_at", "ended_by", "ended_at")
 PART_COLUMNS = ("scenario", "logs", "rules", "tide", "questions", "state", "added_by", "added_at")
 REPLAY_COLUMNS = ("n", "scenario", "noise", "speed", "after", "state", "pass", "run_id", "progress", "error",
                   "requested_by", "requested_at", "started_at", "finished_at")
@@ -923,6 +967,8 @@ REPLAY_COLUMNS = ("n", "scenario", "noise", "speed", "after", "state", "pass", "
 
 def _row(r) -> dict:
     d = dict(zip(COLUMNS, r))
+    d["index_prefix"] = d["index_prefix"] or replay.LEGACY_PREFIX
+    d["index_pattern"] = replay.streams(d["index_prefix"], d["namespace"])     # its data streams, as Kibana reads them
     d["scenarios"] = json.loads(d["scenarios"] or "[]")
     d["progress"] = json.loads(d["progress"]) if d["progress"] else None
     d["cleanup"] = json.loads(d["cleanup"]) if d["cleanup"] else None

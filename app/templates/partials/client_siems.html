@@ -18,7 +18,7 @@
     {% set edit_id = 'siem-edit-' ~ loop.index %}
     <div class="client-list-item client-list-item--{% if s.is_active %}active{% else %}inactive{% endif %}">
         <div class="client-list-item__body">
-            <span class="client-siem-dot" style="--swatch: {{ s.color or 'var(--color-border)' }}" title="This destination's card colour"></span>
+            <span class="client-siem-dot" style="--swatch: {{ s.color or 'var(--color-border)' }}" title="{{ "Its colour in Kibana" if s.color_from_kibana else "This destination's card colour" }}"></span>
             <span class="client-list-item__title cursor-default">{{ s.label }}</span>
             <span class="badge badge-muted fs-xs">{{ s.siem_type }}</span>
             <span class="badge badge-info badge--xs">{{ s.name }}</span>
@@ -67,7 +67,14 @@
                     <p class="form-hint">Off: the rules with an ATT&amp;CK technique, and your own. On: every rule Wazuh has, thousands more. Takes effect at the next sync.</p>
                     {% endif %}
                     <label class="form-label mt-sm">Card colour</label>
-                    <div class="client-siem-color-row">
+                    {% if s.siem_type != 'wazuh' %}
+                    <label class="flex items-center gap-sm">
+                        <input type="checkbox" name="color_from_kibana" value="1"{% if s.color_from_kibana %} checked{% endif %}
+                               data-change="clientSiems.kibanaColor"> Match its colour in Kibana
+                    </label>
+                    <p class="form-hint">Its space's colour in Kibana, read now and at every sync. Pick a colour below to use your own instead.</p>
+                    {% endif %}
+                    <div class="client-siem-color-row{% if s.color_from_kibana %} client-siem-color-row--kibana{% endif %}">
                         {% for c in destination_color_palette %}
                         <button type="button" class="client-siem-swatch{% if (s.color or '') | lower == c | lower %} client-siem-swatch--selected{% endif %}"
                                 style="--swatch: {{ c }}" data-color="{{ c }}"
@@ -181,10 +188,16 @@
                     <input type="text" name="default_index" class="form-input" placeholder="logs-*">
                 </div>
                 <div>
-                    <label class="form-label">
-                        Card colour &mdash; a free one is pre-selected; pick another if you'd rather
-                    </label>
-                    <div class="client-siem-color-row">
+                    <label class="form-label">Card colour</label>
+                    {# Ticked by default: a new destination takes its space's colour in Kibana; the free
+                       colour picked below stands for a Wazuh manager, or until Kibana answers. #}
+                    <div id="add-siem-kibana-color">
+                        <label class="flex items-center gap-sm">
+                            <input type="checkbox" name="color_from_kibana" value="1" checked data-change="clientSiems.kibanaColor"> Match its colour in Kibana
+                        </label>
+                        <p class="form-hint">Its space's colour in Kibana, read now and at every sync. Pick a colour below to use your own instead.</p>
+                    </div>
+                    <div class="client-siem-color-row client-siem-color-row--kibana">
                         {% for c in destination_color_palette %}
                         <button type="button" class="client-siem-swatch{% if c | lower == next_free_color | lower %} client-siem-swatch--selected{% endif %}"
                                 style="--swatch: {{ c }}" data-color="{{ c }}"

@@ -9,6 +9,7 @@ Install checks read the shared database; client checks read one client's databas
 """
 from __future__ import annotations
 
+import glob
 import json
 import logging
 import os
@@ -97,6 +98,21 @@ def _orphaned_db_files(conn, ctx):
         for f in client_deletion.orphans(conn, ctx["data_dir"])]
 
 
+def _role_templates_upgrade(conn, ctx):
+    """Groups whose pages had different access when migration 118 made them one (role_access_upgrade)."""
+    from app.services import permissions
+    if not {"role_access_upgrade", "clients", "roles"} <= _tables(conn):
+        return [], []
+    rows = conn.execute(
+        "SELECT c.name, r.name, u.perm_group, u.pages_before, u.access_after FROM role_access_upgrade u "
+        "JOIN clients c ON c.id = u.client_id JOIN roles r ON r.id = u.role_id ORDER BY 1, 2, 3").fetchall()
+    return ["client", "role", "group", "pages before", "access now"], [
+        (client, permissions.role_label(role),
+         permissions.GROUP_BY_KEY[group].name if group in permissions.GROUP_BY_KEY else group,
+         pages, permissions.ACCESS_LABELS.get(access, access))
+        for client, role, group, pages, access in rows]
+
+
 # ── client checks (one client's database) ────────────────────────────────
 
 def _scoped(sql_template: str, needs: Tuple[str, ...]) -> Callable:
@@ -159,10 +175,12 @@ def _stale_destinations(conn, ctx):
 def _custom_under_elastic_id(conn, ctx):
     """Custom rules held under the rule id of one of the Elastic rules built into TIDE (attached
     from the reference database)."""
+    from app.services.rule_facts import ready
     from app.services.rule_origins import PREBUILT_SQL
     scopes = ctx["scopes"]
     if not scopes or "detection_rules" not in _tables(conn):
         return [], []
+    ready(conn)              # the facts' columns PREBUILT_SQL reads (rolled back with the check if it adds them)
     values = ", ".join("(?, ?, ?)" for _ in scopes)
     try:
         cur = conn.execute(
@@ -405,6 +423,15 @@ CHECKS: List[Check] = [
                needs=("client_siem_map", "clients")),
     ),
     Check(
+        "role_templates_upgrade", "Role Templates to check after the upgrade to permission groups", "install", "info",
+        "In 7.1.5 Role Templates went from a Read and a Write box per page to one choice per group of pages. "
+        "Each group took the lowest access its pages had; these are the groups whose pages had different access, "
+        "so the role can now do less on some of those pages than before.",
+        "Open the client's page, Users, Role Templates, and choose the access the role should have. A row goes "
+        "once that group is set for the role, or the client is reset to the defaults.",
+        _role_templates_upgrade,
+    ),
+    Check(
         "super_admins", "Who is a super admin", "install", "info",
         "Users with Platform Admin: they see every client and can change every setting.",
         "Grant or revoke it with Platform Admin in Management → Users.",
@@ -591,6 +618,8 @@ def run_checks(db, check_ids: List[str], clients: List[Dict]) -> Dict[str, Any]:
         ctx = {"data_dir": data_dir, "client_id": client["id"], "scopes": scopes}
         try:
             with tenant_context_for(client["id"]), db.get_connection() as conn:
+                from app.services.rule_facts import ready
+                ready(conn)          # the facts' columns checks read, before their rolled-back transactions
                 results = [one(c, conn, ctx) for c in client_checks]
         except Exception as exc:
             logger.warning("Diagnostics could not open %s's database", client.get("name"), exc_info=True)
@@ -774,11 +803,11 @@ def by_check(results: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
 # ── snapshot ─────────────────────────────────────────────────────────────
 
 def recent_errors(log_path: Optional[str] = None, limit: int = 10, hours: int = 24,
-                  client_ids: Optional[List[str]] = None) -> Dict[str, Any]:
+                  client_ids: Optional[List[str]] = None, contains: str = "") -> Dict[str, Any]:
     """The newest ERROR lines in TIDE's log, each with its error code, and how many there were in the
     last ``hours``, in all and by code (most first). With ``client_ids``, only lines recorded against
     one of those clients (each line carries the request's client), so one client's view never shows
-    another's errors."""
+    another's errors. With ``contains``, only lines whose message holds that text."""
     log_path = log_path if log_path is not None else os.getenv("TIDE_LOG_FILE", "/app/data/log/tide.log")
     if not log_path or not os.path.exists(log_path):
         return {"available": False, "count": 0, "entries": [], "by_code": []}
@@ -796,6 +825,8 @@ def recent_errors(log_path: Optional[str] = None, limit: int = 10, hours: int = 
                 continue
             if client_ids is not None and rec.get("client_id") not in client_ids:
                 continue
+            if contains and contains not in str(rec.get("msg", "")):
+                continue
             try:
                 at = datetime.strptime(str(rec.get("ts", ""))[:19], "%Y-%m-%dT%H:%M:%S")
             except ValueError:
@@ -809,6 +840,134 @@ def recent_errors(log_path: Optional[str] = None, limit: int = 10, hours: int = 
                            "message": str(rec.get("msg", ""))[:300]})
     return {"available": True, "count": count, "entries": list(reversed(newest)), "hours": hours,
             "by_code": sorted(by_code.items(), key=lambda cn: (-cn[1], cn[0]))}
+
+
+OUT_OF_MEMORY = "Out of Memory"      # how DuckDB words its out-of-memory error
+CHECKPOINT_PUT_OFF = "Cannot CHECKPOINT"    # how DuckDB words a checkpoint it won't run while another query is open
+LARGEST_TABLES = 8                   # the tables shown for each open database: those holding most rows
+
+
+def recent_lines(contains: str, hours: int = 24, log_path: Optional[str] = None) -> Optional[int]:
+    """How many lines TIDE logged in the last ``hours`` that hold ``contains``, at any level, across its
+    log file and the older files kept beside it. None when TIDE writes no log file. (``recent_errors``
+    reads errors only, and only the newest part of the newest file.)"""
+    log_path = log_path if log_path is not None else os.getenv("TIDE_LOG_FILE", "/app/data/log/tide.log")
+    if not log_path or not os.path.exists(log_path):
+        return None
+    since = datetime.utcnow() - timedelta(hours=hours)
+    needle, count = contains.encode(), 0
+    for path in [log_path] + sorted(glob.glob(glob.escape(log_path) + ".*")):
+        try:
+            if datetime.utcfromtimestamp(os.path.getmtime(path)) < since:
+                continue                            # last written before the window: nothing in it counts
+            with open(path, "rb") as fh:
+                data = fh.read()
+        except OSError:
+            continue
+        if needle not in data:
+            continue
+        for raw in data.splitlines():
+            if needle not in raw:
+                continue
+            try:
+                at = datetime.strptime(str(json.loads(raw).get("ts", ""))[:19], "%Y-%m-%dT%H:%M:%S")
+            except (ValueError, AttributeError):
+                continue
+            count += at >= since
+    return count
+
+
+def _meminfo() -> Dict[str, Optional[int]]:
+    """The host's memory in bytes, ``{"total", "available"}`` (None where /proc can't say)."""
+    out: Dict[str, Optional[int]] = {"total": None, "available": None}
+    try:
+        with open("/proc/meminfo", encoding="ascii") as fh:
+            for line in fh:
+                key, _, rest = line.partition(":")
+                if key in ("MemTotal", "MemAvailable"):
+                    out["total" if key == "MemTotal" else "available"] = int(rest.split()[0]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return out
+
+
+def _own_memory() -> Optional[int]:
+    """This TIDE process's resident memory in bytes, None where /proc can't say."""
+    try:
+        with open("/proc/self/status", encoding="ascii") as fh:
+            for line in fh:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def _size(path: str) -> Optional[int]:
+    return os.path.getsize(path) if path and os.path.exists(path) else None
+
+
+def _row_counts(conn) -> List[Tuple[str, int]]:
+    """Every table of the connection's database with the rows it holds, most first. Counted, in one query:
+    DuckDB's own estimate (``duckdb_tables().estimated_size``) still counts rows since deleted, so a table
+    a sync empties and fills again (alert counts, a SIEM's spaces) reads many times its size."""
+    tables = conn.execute(
+        "SELECT schema_name, table_name FROM duckdb_tables() WHERE database_name = current_database() "
+        "AND NOT internal AND NOT temporary ORDER BY table_name").fetchall()
+    if not tables:
+        return []
+
+    def quoted(name: str, mark: str) -> str:
+        return mark + str(name).replace(mark, mark * 2) + mark
+
+    counts = " UNION ALL ".join(
+        f"SELECT {quoted(table, chr(39))}, count(*) FROM {quoted(schema, chr(34))}.{quoted(table, chr(34))}"  # nosec B608 # names read from DuckDB's own catalogue and quoted, never input
+        for schema, table in tables)
+    held = conn.execute(counts).fetchall()
+    return sorted(((str(t), int(n or 0)) for t, n in held), key=lambda tn: (-tn[1], tn[0]))
+
+
+def memory(db) -> Dict[str, Any]:
+    """Memory, for a super admin: the host's CPUs and memory, this TIDE process's, the DuckDB limit
+    each database has (TIDE_DUCKDB_MEMORY_LIMIT) and, for each database open now, how much of it DuckDB
+    holds, what it has written to temporary files, its file and WAL sizes, and the tables it holds most
+    rows in (``tables``, ``rows`` in all); the out-of-memory errors and the checkpoints put off in the last
+    24 hours; and what TIDE has had to close on a connection a request gave back (``results_closed``,
+    ``transactions_rolled_back``, since it started). Reads only; a database not open now isn't opened for it."""
+    from app.services import connection_pool
+    with db.get_shared_connection() as conn:
+        files = {f: n for n, f in conn.execute(
+            "SELECT name, db_filename FROM clients WHERE db_filename IS NOT NULL").fetchall()}
+    shared = os.path.abspath(db.db_path)
+    databases = []
+    pool = connection_pool.get_pool()
+    for path in pool.open_paths():
+        name = os.path.basename(path)
+        row = {"file": name, "name": "Shared" if os.path.abspath(path) == shared else files.get(name) or name,
+               "used": None, "temporary": None, "limit": None, "size": _size(path), "wal": _size(path + ".wal"),
+               "tables": [], "rows": None}
+        try:
+            with pool.acquire(path) as conn:
+                row["used"], row["temporary"] = conn.execute(
+                    "SELECT sum(memory_usage_bytes), sum(temporary_storage_bytes) FROM duckdb_memory()").fetchone()
+                row["limit"] = conn.execute("SELECT current_setting('memory_limit')").fetchone()[0]
+                held = _row_counts(conn)
+                row["rows"] = sum(n for _t, n in held)
+                row["tables"] = [{"name": t, "rows": n} for t, n in held[:LARGEST_TABLES] if n]
+        except Exception:  # noqa: BLE001 - shown as not known
+            logger.warning("Diagnostics could not read the memory of %s", name, exc_info=True)
+        databases.append(row)
+    databases.sort(key=lambda r: (r["name"] != "Shared", str(r["name"]).lower()))
+    closed = pool.stats()
+    return {
+        "cpus": os.cpu_count(), **_meminfo(), "tide": _own_memory(),
+        "limit": connection_pool.DUCKDB_MEMORY_LIMIT, "limit_set": bool(os.getenv("TIDE_DUCKDB_MEMORY_LIMIT")),
+        "threads": connection_pool.DUCKDB_THREADS, "databases": databases, "code": errors.D566.code,
+        "out_of_memory": recent_errors(limit=1, hours=24, contains=OUT_OF_MEMORY)["count"],
+        "checkpoints_put_off": recent_lines(CHECKPOINT_PUT_OFF, hours=24),
+        "results_closed": closed.get("results_closed", 0),
+        "transactions_rolled_back": closed.get("transactions_rolled_back", 0),
+    }
 
 
 def snapshot(db, clients: List[Dict], full: bool = True) -> Dict[str, Any]:

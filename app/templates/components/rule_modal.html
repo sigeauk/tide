@@ -27,9 +27,9 @@
 {% set scope_qs = 'space=' ~ (space | urlencode) ~ ('&siem_id=' ~ (siem_id | urlencode) if siem_id else '') %}
 {% set rule_qs = 'rule_id=' ~ (rule.rule_id | urlencode) ~ '&siem_id=' ~ (siem_id | urlencode) ~ '&space=' ~ (space | urlencode) %}
 {# A finding's bell, in the Rule Monitoring and Tuning sections: Unmute rule on one muted on its own, else Mute rule…
-   (its dialog opens over the window, which comes back as it is then). For who can change Rule Health. #}
+   (its dialog opens over the window, which comes back as it is then). For who can write Rule Tuning (#133). #}
 {% macro mute_buttons(f) -%}
-{% if can_fix and siem_id %}
+{% if can_tune and siem_id %}
 {% if f.muted and f.muted.what == 'rule' %}
 <button name="Unmute Rule" type="button" class="btn-icon"
         hx-post="/api/rule-monitoring/unmute" hx-vals='{{ {"rule_id": rule.rule_id, "siem_id": siem_id, "space": space, "issue": f.muted.issue, "cause": f.muted.cause} | tojson }}'
@@ -113,7 +113,7 @@
                         hx-headers='{"X-Return-Modal": "rule"}' hx-include="unset">
                     {{ icon('refresh-cw', '14') }}<span>Sync this rule</span>
                 </button>
-                {% if siem_id %}
+                {% if siem_id and can_tune %}
                 <button name="Raise Issue" type="button" role="menuitem" class="rh-more__item"
                         title="Raise a GitLab issue for this rule, with its Rule Monitoring problems, or copy it as Markdown"
                         hx-get="/api/rule-monitoring/copy?rule_id={{ rule.rule_id | urlencode }}&amp;siem_id={{ siem_id | urlencode }}&amp;space={{ space | urlencode }}&amp;from=window"
@@ -488,7 +488,7 @@
                 {# What Rule Monitoring found on this rule (rule_issues.rule_findings), only when it found
                    something: each in full -- severity, issue, cause, what was found, who fixes it and
                    since when -- unmuted first; a muted one says by whom and why. The count is of those
-                   not muted. Who can change Rule Health (``can_fix``) can Mute rule… each here, as on
+                   not muted. Who can write Rule Tuning (``can_tune``) can Mute rule… each here, as on
                    Rule Monitoring's rows (its dialog opens over the window, which comes back as it is
                    then), Unmute rule one muted on its own, and Raise issue for the rule (#106); the rest
                    is Rule Monitoring's: the link opens it on this rule. #}
@@ -872,7 +872,8 @@
                     <div class="rm-about rm-exceptions">
                     {% for lst in exceptions.lists %}
                     <p class="rm-label" title="List {{ lst.list_id }}">{{ lst.label }}</p>
-                    {% if not lst.read %}<p class="rm-empty">Not read yet: the next sync reads it.</p>
+                    {% if lst.missing %}<p class="rm-empty">Not in Kibana: Kibana has no list with this id, so it excepts nothing.</p>
+                    {% elif not lst.read %}<p class="rm-empty">Not read yet: the next sync reads it.</p>
                     {% elif not lst.list_items %}<p class="rm-empty">No items.</p>{% endif %}
                     {% if lst.list_items %}
                     <div class="rm-items">

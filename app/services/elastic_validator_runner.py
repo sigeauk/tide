@@ -22,6 +22,9 @@ rule type Elastic doesn't check (machine learning) has no problems.
 
 ``--self-test`` checks it tells a good query from a broken one and an unknown field, and exits 1 if
 not: the image build runs it, so a change in Elastic's code fails the build rather than ship broken.
+
+``--serve IDLE`` keeps it running for TIDE (``elastic_validator``): one request per line in, one answer
+per line out, Elastic's schemas loaded once, until IDLE seconds pass with no request or stdin closes.
 """
 import json
 import os
@@ -253,13 +256,17 @@ def _check(rule, data, meta, accepted):
     return problems
 
 
-def run(request):
-    """``request`` as the module docstring says; the answer to print."""
+def run(request, kept=False):
+    """``request`` as the module docstring says; the answer to print. ``kept`` (``serve``): Elastic's schemas
+    stay loaded from the last request, and only what was built from the client's fields is forgotten."""
     from importlib.metadata import version
     FIELDS.clear()
     for pattern, fields in (request.get("fields") or {}).items():
         FIELDS[pattern] = {str(f): str(t) for f, t in (fields or {}).items()}
-    clear_caches()
+    if kept:
+        _fields_changed()
+    else:
+        clear_caches()
     stack = stack_key(request.get("stack"))
     results = {}
     for key, rule in (request.get("rules") or {}).items():
@@ -302,7 +309,29 @@ def self_test():
     return ok
 
 
+def serve(idle_s):
+    """``--serve IDLE``: answer one request per line on stdin with one line on stdout, Elastic's schemas
+    loaded once, until no request comes for ``idle_s`` seconds or TIDE closes stdin. A request Elastic's
+    code trips over is answered ``{"error": …}`` and the next is served."""
+    import select
+    while True:
+        ready, _w, _x = select.select([sys.stdin], [], [], idle_s)
+        if not ready:
+            return 0
+        line = sys.stdin.readline()
+        if not line:
+            return 0
+        try:
+            answer = run(json.loads(line), kept=True)
+        except Exception as exc:  # noqa: BLE001 - said to TIDE, which tries a process of its own
+            answer = {"error": f"{type(exc).__name__}: {exc}"[:500]}
+        sys.stdout.write(json.dumps(answer) + "\n")
+        sys.stdout.flush()
+
+
 if __name__ == "__main__":
     if "--self-test" in sys.argv:
         sys.exit(0 if self_test() else 1)
+    if "--serve" in sys.argv:
+        sys.exit(serve(float(sys.argv[sys.argv.index("--serve") + 1])))
     json.dump(run(json.load(sys.stdin)), sys.stdout)

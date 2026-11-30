@@ -73,6 +73,8 @@ from app.inventory_engine import (
 from app.models.inventory import HostCreate, HostUpdate, SoftwareCreate, SoftwareUpdate, SystemCreate, SystemUpdate, MITRE_TACTICS, PlaybookStep
 from app.services.database import get_database_service, rule_json_keys
 
+from app.log import client_label, system_label, baseline_label
+
 logger = logging.getLogger(__name__)
 router = APIRouter(tags=["inventory"])
 
@@ -216,7 +218,7 @@ def _system_hardening(system_id: str) -> list:
         with get_database_service().get_connection() as conn:
             return wazuh_assets.system_hardening(conn, system_id)
     except Exception:
-        logger.debug("No hardening for system %s", system_id, exc_info=True)
+        logger.debug("No hardening for system %s", system_label(system_id), exc_info=True)
         return []
 
 
@@ -301,7 +303,8 @@ async def api_wazuh_agents_save(request: Request, system_id: str, user: RequireU
     with db.get_connection() as conn:
         wazuh_assets.save_system_sources(conn, system_id, sources)
     problems = await run_in_threadpool(wazuh_assets.refresh_system, db, client_id, system_id)
-    logger.info("Wazuh agents of system %s set to %d destination(s) by %s", system_id, len(sources), user.username)
+    logger.info("Wazuh agents of system %s set to %d destination(s) by %s", system_label(system_id, client_id),
+                len(sources), user.username)
     if problems:
         return _wazuh_agents_dialog(request, system_id, client_id, problems)
     return _system_page_reload()
@@ -1063,7 +1066,7 @@ def api_template_manage(request: Request, baseline_id: str, user: CurrentUser, c
     if not pb:
         raise HTTPException(status_code=404, detail="Baseline not found")
     # Applying changes a system, so it is offered only to those who may edit systems.
-    can_apply = user is None or user.can_write("page:systems")
+    can_apply = user is None or user.can_write("coverage")
     show = show if show in ("edit", "apply", "import", "export") else "edit"
     return _render("partials/template_manage_dialog.html", request, {
         "baseline": pb, "show": show, "can_apply": can_apply,
@@ -1119,7 +1122,8 @@ def api_create_baseline_from_mitre(
                                             f"{len({t['id'].upper() for t in techniques})} techniques.",
         client_id=client_id,
     )
-    logger.info("Baseline %s created from ATT&CK %s %s by %s", baseline.id, spec.detail_kind, detail["id"], user.username)
+    logger.info("Baseline %s created from ATT&CK %s %s by %s", baseline_label({"id": baseline.id, "name": baseline.name}), spec.detail_kind,
+                detail["id"], user.username)
     url = f"/baselines?baseline_id={quote(baseline.id)}&group=baseline"
     if request.headers.get("HX-Request") == "true":
         resp = HTMLResponse("")
@@ -1191,7 +1195,8 @@ def api_create_baseline_from_rules(
     )
     if baseline is None:
         raise HTTPException(status_code=404, detail="That baseline isn't one of this client's templates.")
-    logger.info("Baseline %s %s from %d %s rules (%d already in it) by %s", baseline.id,
+    logger.info("Baseline %s %s from %d %s rules (%d already in it) by %s",
+                baseline_label({"id": baseline.id, "name": baseline.name}),
                 "extended" if baseline_id else "created", added, library, skipped, user.username)
     resp = HTMLResponse("")
     resp.headers["HX-Redirect"] = f"/baselines?baseline_id={quote(baseline.id)}&group=baseline"
@@ -1246,6 +1251,11 @@ def _rule_export_payloads_for_refs(conn, refs: set[str]) -> dict:
         if rule_key in seen_rules:
             continue
         seen_rules.add(rule_key)
+        # An exported rule is whole: what TIDE keeps in columns beside its JSON (its score detail, field
+        # check lines, search time and last run) goes back into it, so an import has them.
+        from app.services import rule_facts
+        payload["raw_data"] = json.dumps(rule_facts.whole(_decode_rule_raw_data(payload.get("raw_data")), payload),
+                                         default=str)
         for ref in matched_refs:
             found[ref] = payload
     return found
@@ -1309,7 +1319,7 @@ def _ensure_baseline_import_schema(client_id: str) -> None:
         try:
             conn.execute("ALTER TABLE step_detections ADD COLUMN IF NOT EXISTS logical_rule_id VARCHAR")
         except Exception:
-            logger.debug("step_detections logical identity column repair failed for %s", client_id, exc_info=True)
+            logger.debug("step_detections logical identity column repair failed for client %s", client_label(client_id), exc_info=True)
 
 
 def _import_name(source_name: str, existing_names: set[str]) -> str:
@@ -1358,7 +1368,7 @@ async def import_baseline_json(
     if conflict == "override" and target_baseline_id:
         # The current import remains copy-first; the target ID is returned so
         # the operator can explicitly choose the existing baseline in the UI.
-        logger.info("Baseline import requested override for target %s", target_baseline_id)
+        logger.info("Baseline import requested override for target %s", baseline_label(target_baseline_id, client_id))
     source_rules = payload.get("rules") or [] if include_rules else []
     db = get_database_service()
     imported_ids = {}
@@ -1411,6 +1421,8 @@ async def import_baseline_json(
                     client_id, original_id, *rule_json_keys(raw_data),
                 ],
             )
+        from app.services import rule_facts
+        rule_facts.refresh(conn, logical_sources)      # the imported rules' facts, from the JSON just written
     for original_id, source_siem_id, source_space in logical_sources:
         db.ensure_logical_rule_identity(
             original_id, original_id, source_siem_id, source_space
@@ -1605,6 +1617,8 @@ async def _import_baseline_payload(payload: dict, client_id: str, system_id: str
                     client_id, original_id, *rule_json_keys(raw_data),
                 ],
             )
+        from app.services import rule_facts
+        rule_facts.refresh(conn, logical_sources)      # the imported rules' facts, from the JSON just written
     for original_id, source_siem_id, source_space in logical_sources:
         db.ensure_logical_rule_identity(
             original_id, original_id, source_siem_id, source_space
@@ -2416,10 +2430,10 @@ def _hunt_suggestions(request: Request, user, client_id: str, step_id: str, q: s
         "hunts": hunts[:50 if q else 25], "query": q, "technique_ids": ids, "step_id": step_id,
         "system_id": system_id, "technique_url": (f"/api/systems/{system_id}/steps/{step_id}" if system_id
                                                   else f"/api/baselines/tactics/{step_id}"),
-        "can_add": bool(system_id) and (not user or user.can_write("page:systems")),
+        "can_add": bool(system_id) and (not user or user.can_write("coverage")),
         "run": {"destinations": dests, "lookbacks": hunt_runner.LOOKBACKS, "lookback": "24h",
-                "can_run": not user or user.can_read("page:hunting"),
-                "can_save": not user or user.can_write("page:hunting")},
+                "can_run": not user or user.can_read("libraries"),
+                "can_save": not user or user.can_write("libraries")},
     })
 
 
@@ -2461,7 +2475,7 @@ def _elastic_suggestions(request: Request, user, step_id: str, q: str, technique
                         rules.append(r)
     return _render("partials/technique_elastic.html", request, {
         "own": own, "rules": rules[:50 if q else 25], "query": q, "technique_ids": ids, "technique_url": technique_url,
-        "can_deploy": not user or user.can_write("page:elastic"),
+        "can_deploy": not user or user.can_write("libraries"),
     })
 
 
@@ -2607,7 +2621,7 @@ def api_run_technique_hunt(
     from app.services.database import get_database_service
     error = lambda text: HTMLResponse(f'<div class="alert alert-danger">{escape(text)}</div>')   # noqa: E731
     item = _technique_hunt(system_id, step_id, coverage_id, client_id)
-    if user and not user.can_read("page:hunting"):
+    if user and not user.can_read("libraries"):
         return error("Running hunts needs access to the Hunting page.")
     db = get_database_service()
     dests = _hunt_destinations(db, client_id, system_id)
@@ -2948,7 +2962,7 @@ async def api_map_by_attack(request: Request, system_id: str, user: RequireUser,
         return missing
     picks = [str(p) for p in (await request.form()).getlist("pick")]
     mapped = await run_in_threadpool(map_rules_by_attack, system_id, picks, client_id, _actor(user))
-    logger.info("Mapped %d rule(s) by ATT&CK id on system %s", mapped, system_id)
+    logger.info("Mapped %d rule(s) by ATT&CK id on system %s", mapped, system_label(system_id, client_id))
     return _system_page_reload()
 
 

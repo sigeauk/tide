@@ -1,0 +1,84 @@
+{#
+  The Role mapping dialog's body (components/keycloak_role_mapping.html), drawn again by Add mapping and
+  each mapping's Delete. A mapping gives everyone in a Keycloak group a starting role and, optionally,
+  clients; it is used when their account is made, then TIDE sets their clients and roles (#133).
+  Context: mappings (DatabaseService.list_keycloak_mappings), clients, roles (KEYCLOAK_ROLES), seen (the
+  groups and realm roles recent sign-ins carried, the newest first).
+#}
+{% from "macros/icons.html" import icon %}
+<p class="text-secondary m-0">The first time someone signs in with Keycloak, the mappings their groups match give
+    them a starting role, and put them on the clients named, with that role. After that, their clients and roles
+    are set in TIDE. Their starting role is ticked when you add them to a client.</p>
+
+{% if mappings %}
+<table class="mapping-table">
+    <thead><tr>
+        <th>Keycloak group</th>
+        <th>Starting role</th>
+        <th>Clients</th>
+        <th class="mgmt-users__more"><span class="sr-only">Actions</span></th>
+    </tr></thead>
+    <tbody>
+    {% for m in mappings %}
+        <tr>
+            <td class="mono nowrap" title="Added by {{ m.created_by or 'TIDE' }}{% if m.created_at %} on {{ m.created_at.strftime('%Y-%m-%d') }}{% endif %}">{{ m.kc_name }}</td>
+            <td class="nowrap">{{ m.role | title }}</td>
+            <td>
+                {% if m.clients %}
+                <div class="chip-row">{% for c in m.clients %}<span class="tenant-chip">{{ c.name }}</span>{% endfor %}</div>
+                {% else %}
+                <span class="text-muted">None: a starting role only</span>
+                {% endif %}
+            </td>
+            <td class="mgmt-users__more">
+                {# A button in the row, as Manage users' Remove is: a dialog keeps its clicks, so no ⋮ in it. #}
+                <button name="Delete Mapping" type="button" class="btn btn-ghost btn-sm text-danger btn-xs"
+                        hx-delete="/api/management/keycloak/role-mapping/{{ m.id }}"
+                        hx-target="#kc-mapping-body" hx-swap="innerHTML"
+                        hx-confirm="Delete the mapping of '{{ m.kc_name }}' to {{ m.role | title }}? Nobody's clients or roles change."
+                        title="Delete this mapping">{{ icon('trash-2', '12') }} Delete</button>
+            </td>
+        </tr>
+    {% endfor %}
+    </tbody>
+</table>
+{% else %}
+<p class="rm-empty">No mappings yet: someone signing in with Keycloak for the first time gets no role and no client
+    until an admin adds them to one.</p>
+{% endif %}
+
+<hr class="divider-line">
+
+<form name="Add Mapping" hx-post="/api/management/keycloak/role-mapping" hx-target="#kc-mapping-body" hx-swap="innerHTML"
+      class="stack gap-md">
+    <div class="form-grid-2 gap-ms">
+        <div class="stack gap-xs">
+            <label class="form-label" for="kc-map-name">Keycloak group</label>
+            <input id="kc-map-name" name="kc_name" class="form-input" list="kc-map-seen" required autocomplete="off"
+                   placeholder="analyst-l1">
+            <datalist id="kc-map-seen">
+                {% for n in seen %}<option value="{{ n.name }}">{{ 'Group' if n.kind == 'group' else 'Realm role' }}</option>{% endfor %}
+            </datalist>
+        </div>
+        <div class="stack gap-xs">
+            <label class="form-label" for="kc-map-role">Starting role</label>
+            <select id="kc-map-role" name="role" class="form-input">
+                {% for r in roles %}<option value="{{ r }}"{% if r == 'ANALYST' %} selected{% endif %}>{{ r | title }}</option>{% endfor %}
+            </select>
+        </div>
+    </div>
+    <div class="stack gap-xs">
+        <label class="form-label" for="kc-map-clients">Clients</label>
+        <select id="kc-map-clients" name="client_ids" class="form-input" multiple data-placeholder="None: a starting role only">
+            {% for c in clients %}<option value="{{ c.id }}">{{ c.name }}</option>{% endfor %}
+        </select>
+    </div>
+    <p class="form-hint m-0">
+        {%- if seen %}Seen at recent sign-ins: {% for n in seen[:20] %}<span class="mono">{{ n.name }}</span>{{ ', ' if not loop.last }}{% endfor %}{{ '…' if seen | length > 20 }}.
+        {%- else %}No sign-in has carried a group yet. Keycloak sends them once TIDE's clients in Keycloak have a Group
+        Membership mapper (see the guide's Single sign-on with Keycloak).{% endif %}
+        The same group and role again adds its clients to the mapping.</p>
+    <div>
+        <button name="Add Mapping" type="submit" class="btn btn-primary">{{ icon('plus', '14') }} Add mapping</button>
+    </div>
+</form>

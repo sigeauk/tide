@@ -15,6 +15,7 @@ from typing import Optional, Tuple
 from app import elastic_helper
 from app.services import elastic_rules as er
 from app.services import rule_origins
+from app.log import rule_label, siem_label
 
 logger = logging.getLogger(__name__)
 
@@ -106,7 +107,7 @@ def _remember_version(db, client_id: str, siem_id: str, running: Optional[str]) 
         with tenant_context_for(client_id):
             db.record_siem_version(siem_id, running)
     except Exception:
-        logger.warning("Could not store the Elastic version of SIEM %s", siem_id, exc_info=True)
+        logger.warning("Could not store the Elastic version of SIEM %s", siem_label(siem_id), exc_info=True)
 
 
 def deploy(db, client_id: str, actor_id: str, actor: str, upstream_id: str, siem_id: str, space: str,
@@ -167,7 +168,7 @@ def deploy(db, client_id: str, actor_id: str, actor: str, upstream_id: str, siem
     try:
         sync_single_rule(db, client_id, new_key[0], siem_id, space, actor_id, actor)
     except Exception:
-        logger.exception("Post-deploy sync of %s failed", new_key[0])
+        logger.exception("Post-deploy sync of rule %s failed", rule_label(rule["name"], new_key[0]))
     rule_origins.record_for_client(db, client_id, new_key, "elastic", upstream_id, "deployed", actor,
                                    version=version)
     version_text = f", version {version}" if version else ""
@@ -177,6 +178,7 @@ def deploy(db, client_id: str, actor_id: str, actor: str, upstream_id: str, siem
         detail={"message": f'Deployed from Elastic\'s rule "{rule["name"]}"{version_text}.',
                 "rule_name": rule["name"], "upstream_id": upstream_id},
     )
-    logger.info("Deployed Elastic rule %s to %s/%s as %s by %s", upstream_id, siem_id, space, new_key[0], actor)
+    logger.info("Deployed Elastic rule %s to %s/%s as %s by %s", rule_label(rule["name"], upstream_id), siem_label(siem_id), space,
+                new_key[0], actor)
     state_text = "enabled" if enabled else "disabled"
     return 200, f'Deployed "{body.get("name") or rule["name"]}" to {name}, {state_text}.', new_key, ""

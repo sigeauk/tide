@@ -1,0 +1,174 @@
+{#
+  One of Home's lists, without its heading: ``home_list`` is what app/services/home.py worked out for
+  ``home_key`` (monitoring, tuning, reviews, validations or issues), with ``days`` and ``review_ahead``.
+  Home (pages/core/home.html) shows each under its own folding title; a dashboard shows one as a card
+  (partials/dashboard_card.html). A list that couldn't be worked out says so; on a dashboard, so does one
+  whose page this person's role can't open (``denied``).
+#}
+{% from "macros/icons.html" import icon %}
+{% from "macros/metrics.html" import metric_flow %}
+{% from "macros/rule_ui.html" import severity_icon, SEVERITY_LOOK %}
+{% from "components/window_ui.html" import tag %}
+
+{# Where the rest are, and how many: ``more`` rows weren't drawn and ``hidden`` were drawn hidden. The
+   line counts both; data-more-base is ``more``, for app.js ("Dashboard layout"), which on a dashboard
+   hides the rows past the card's Items shown, or those that don't fit its height when it Fits, and adds
+   them to it. data-more-only marks a line shown only while some are left out. #}
+{% macro more_link(url, words, more, hidden=0, external=false, only_more=false) -%}
+{%- set total = more + hidden -%}
+{%- if url -%}
+<a class="home-card__more" href="{{ url }}" data-more-base="{{ more }}"{% if only_more %} data-more-only{% if not total %} hidden{% endif %}{% endif %}{% if external %} target="_blank" rel="noopener"{% endif %}>{{ words }}<span data-more-count>{% if total %} ({{ total }} more){% endif %}</span> {{ icon('arrow-right', '13') }}</a>
+{%- else -%}
+<p class="home-card__more text-muted" data-more-base="{{ more }}" data-more-only{% if not total %} hidden{% endif %}>And <span data-more-n>{{ total }}</span> more.</p>
+{%- endif -%}
+{%- endmacro %}
+
+{# The list loads up to home.MOST rows and ``list_shown`` of them show: Home's SHOWN, or on a dashboard
+   the card's Items shown, or every one when it Fits. ``list_keep`` (the dashboard editor) draws the
+   rest hidden, for the card to show them again when its Layout or Items shown changes. #}
+{% set rows_loaded = home_list.rows or [] %}
+{% set rows_drawn = rows_loaded if list_keep else rows_loaded[:list_shown] %}
+{% set rows_more = (home_list.more or 0) + (rows_loaded | length) - (rows_drawn | length) %}
+{% set rows_hidden = [(rows_drawn | length) - list_shown, 0] | max %}
+
+{% if home_list.pending %}
+{% from "components/ui/loading_state.html" import loading_state %}
+{{ loading_state('Loading…', inline=true) }}
+{% elif home_list.denied %}
+<p class="rm-empty">Your role can't open this list's page, so it isn't shown to you.</p>
+{% elif home_list.failed %}
+<div class="alert alert-danger">{{ home_list.failed }}</div>
+{% elif home_key == 'monitoring' %}{% set rm = home_list %}
+        {% if rm.severities or rm.flow %}
+        <div class="home-card__figures">
+            {#- As Rule Monitoring's Errors, Warnings and Info cards count and word them. -#}
+            {% set tips = {'error': "with an error: they don't do their job until it is fixed",
+                           'warning': 'with warnings only: they run, but less well',
+                           'info': 'with only information: worth knowing'} %}
+            {% for sev, n in rm.severities %}{% set look = SEVERITY_LOOK[sev] %}
+            <span class="status-pill status-{{ look.tone }}" title="{{ n }} {{ 'rules (or whole destinations)' if sev != 'info' else 'rules' }} {{ tips[sev] }}">{{ icon(look.icon, '11') }} <span class="status-pill__text">{{ n }}<span class="sr-only"> {{ look.one if n == 1 else look.many }}</span></span></span>
+            {% endfor %}
+            {{ metric_flow(rm.flow) }}
+        </div>
+        {% endif %}
+        {% if rm.rows %}
+        <div class="rm-items">
+            {% for i in rows_drawn %}
+            <div class="rm-item rm-item--{{ {'error': 'error', 'info': 'info'}.get(i.severity, 'warn') }}"{% if loop.index > list_shown %} hidden{% endif %}>
+                <div class="rm-item__main">
+                    <div class="rm-item__name" title="{{ i.title }}">{{ severity_icon(i.severity) }} <a class="rm-item__open" href="{{ i.url }}">{{ i.title }}</a></div>
+                    <div class="rm-item__meta text-muted">{{ i.facts }}</div>
+                </div>
+            </div>
+            {% endfor %}
+        </div>
+        {% elif rm.linked %}
+        <p class="rm-empty">No rule needs action.</p>
+        {% else %}
+        <p class="rm-empty">No SIEM is linked to this client yet.</p>
+        {% endif %}
+        {{ more_link(rm.url, 'Show all in Rule Monitoring', rows_more, rows_hidden) }}
+{% elif home_key == 'tuning' %}{% set tu = home_list %}
+        {% if tu.rows %}
+        <div class="rm-items">
+            {% for r in rows_drawn %}
+            <div class="rm-item rm-item--tuning"{% if loop.index > list_shown %} hidden{% endif %}>
+                <div class="rm-item__main">
+                    <div class="rm-item__name" title="{{ r.name }}">
+                        <button type="button" class="rm-item__open" hx-get="{{ r.url }}" hx-target="#modal-container" hx-swap="innerHTML" hx-include="unset"
+                                title="Open this rule">{{ r.name }}</button></div>
+                    <div class="rm-item__meta">
+                        {% if r.destination %}{{ tag(r.destination, title='Destination') }}{% endif %}
+                        <span title="Alerts a day over the last 7 days{{ ', and the share people recorded as not needing action' if r.share is not none }}">{% if not r.per_day %}No alerts in 7 days{% else %}{{ '{:,.0f}'.format(r.per_day) if r.per_day >= 10 else '%.1f' | format(r.per_day) }} alerts a day{% endif %}{% if r.share is not none %}, {{ '{:.0%}'.format(r.share) }} not needing action{% endif %}</span>
+                        <span class="text-muted">{{ r.reasons | join('; ') }}</span>
+                        {% if r.new %}<span class="text-warning" title="Began in the last {{ days }} days">New</span>{% endif %}
+                    </div>
+                </div>
+            </div>
+            {% endfor %}
+        </div>
+        {% elif tu.linked %}
+        <p class="rm-empty">No rule needs tuning.</p>
+        {% else %}
+        <p class="rm-empty">No SIEM is linked to this client yet.</p>
+        {% endif %}
+        {{ more_link(tu.url, 'Show all in Rule Tuning', rows_more, rows_hidden) }}
+{% elif home_key == 'reviews' %}{% set rv = home_list %}
+        {% if rv.rows %}
+        <div class="rm-items">
+            {% for g in rows_drawn %}
+            <div class="rm-item rm-item--{{ 'na' if g.kind == 'na' else 'gap' }}"{% if loop.index > list_shown %} hidden{% endif %}>
+                <div class="rm-item__main">
+                    <div class="rm-item__name" title="{{ g.title }}">{{ icon('minus-circle' if g.kind == 'na' else 'triangle-alert', '13') }}
+                        <button type="button" class="rm-item__open" hx-get="{{ g.url }}" hx-target="#modal-container" hx-swap="innerHTML" hx-include="unset"
+                                title="Open this technique on {{ g.system }}">{{ g.title }}</button></div>
+                    {% if g.reason %}<p class="rm-item__text">{{ g.reason }}</p>{% endif %}
+                    <div class="rm-item__meta">
+                        {{ tag(g.system, title='System', kind='system') }}
+                        <span class="text-muted">{{ 'Not applicable' if g.kind == 'na' else 'Known gap' }}</span>
+                        <span class="{{ 'text-warning' if g.due else 'text-muted' }}" title="{{ 'Due for review since' if g.due else 'To be reviewed by' }} {{ g.review_by.isoformat() }}">
+                            {{ icon('calendar', '10') }} {{ 'Review due' if g.due else 'Review by ' ~ g.review_by.isoformat() }}
+                        </span>
+                    </div>
+                </div>
+            </div>
+            {% endfor %}
+        </div>
+        {% else %}
+        <p class="rm-empty">No known gap is due for review in the next {{ review_ahead }} days.</p>
+        {% endif %}
+        {{ more_link(rv.url, 'Show all in Systems', rows_more, rows_hidden, only_more=true) }}
+{% elif home_key == 'validations' %}{% set va = home_list %}
+        {% if va.count or va.flow %}
+        <div class="home-card__figures" title="Enabled rules">
+            {% if va.expired %}<span class="status-pill status-danger"><span class="status-pill__text">{{ va.expired }} expired</span></span>{% endif %}
+            {% if va.soon %}<span class="status-pill status-warning"><span class="status-pill__text">{{ va.soon }} due soon</span></span>{% endif %}
+            {{ metric_flow(va.flow, up='validated', down='lapsed', up_good=true) }}
+        </div>
+        {% endif %}
+        {% if va.rows %}
+        <div class="rm-items">
+            {% for r in rows_drawn %}
+            <div class="rm-item rm-item--{{ 'error' if r.status == 'expired' else 'warn' }}"{% if loop.index > list_shown %} hidden{% endif %}>
+                <div class="rm-item__main">
+                    <div class="rm-item__name" title="{{ r.name }}">
+                        <button type="button" class="rm-item__open" hx-get="{{ r.url }}" hx-target="#modal-container" hx-swap="innerHTML" hx-include="unset"
+                                title="Open this rule">{{ r.name }}</button></div>
+                    <div class="rm-item__meta">
+                        {% if r.destination %}{{ tag(r.destination, title='Destination') }}{% endif %}
+                        <span class="{{ 'text-danger' if r.status == 'expired' else 'text-warning' }}">{{ 'Expired' if r.status == 'expired' else 'Due soon' }}</span>
+                        {% if r.checked %}<span class="text-muted">validated {{ r.checked.strftime('%Y-%m-%d') }}</span>{% endif %}
+                    </div>
+                </div>
+            </div>
+            {% endfor %}
+        </div>
+        {% else %}
+        <p class="rm-empty">No enabled rule's validation has expired or is due soon.</p>
+        {% endif %}
+        {{ more_link(va.url if va.count else '', 'Show all in Rule Health', rows_more, rows_hidden) }}
+{% elif home_key == 'issues' %}{% set gi = home_list %}
+        {% if gi.rows %}
+        <div class="rm-items">
+            {% for i in rows_drawn %}
+            <div class="rm-item rm-item--gitlab"{% if loop.index > list_shown %} hidden{% endif %}>
+                <div class="rm-item__main">
+                    <div class="rm-item__name" title="{{ i.title }}">{{ icon('gitlab', '13') }}
+                        <a href="{{ i.web_url }}" target="_blank" rel="noopener" class="text-primary">{{ i.project }}#{{ i.iid }}</a> {{ i.title }}</div>
+                    <div class="rm-item__meta">
+                        {% if i.about %}
+                        {% if i.rule_url %}<button type="button" class="rm-item__open" hx-get="{{ i.rule_url }}" hx-target="#modal-container" hx-swap="innerHTML" hx-include="unset"
+                                title="Open this rule">{{ i.about }}</button>
+                        {% else %}<span>{{ i.about }}</span>{% endif %}
+                        {% endif %}
+                        <span class="text-muted">{{ 'Raised' if i.for_rule else 'Raised in Rule Monitoring' }} by {{ i.created_by }} on {{ i.created_at.strftime('%Y-%m-%d') }}{% if i.assignee %}, assigned to {{ i.assignee_name or i.assignee }}{% endif %}</span>
+                    </div>
+                </div>
+            </div>
+            {% endfor %}
+        </div>
+        {% else %}
+        <p class="rm-empty">No open GitLab issue was raised for this client's rules.</p>
+        {% endif %}
+        {{ more_link(gi.url, 'Show all in GitLab', rows_more, rows_hidden, external=true, only_more=true) }}
+{% endif %}

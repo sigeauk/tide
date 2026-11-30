@@ -32,7 +32,10 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
+from app.services.rule_facts import MATCH_FIELDS, SINCE, col_sql, index_key, known_sql, ready
 from app.services.search_query import SearchQuery
+
+from app.log import siem_label, client_label
 
 logger = logging.getLogger(__name__)
 
@@ -321,6 +324,12 @@ KNOWN: Dict[str, Issue] = {i.id: i for i in (
           "An exception item was added to a list the rule uses in the last 7 days. Worth a look: it may "
           "except more than intended.",
           "Check the exception in the rule's Exceptions section, and its history."),
+    Issue("exception_list_missing", "Exception list not in Kibana", "author", "warning", "rule",
+          "The rule names an exception list Kibana doesn't have: asked for it at the last sync, Kibana answered "
+          "that no list with that id exists. The list was deleted, or the rule came from somewhere it existed, so "
+          "the rule has none of the exceptions it was meant to have from it.",
+          "Link the rule to the list it should use (Kibana's shared exception lists), or, if the list was deleted on "
+          "purpose, take it off the rule in Kibana. Every rule naming the same list is listed together."),
     Issue("duplicate_query", "Same detection deployed twice", "author", "warning", "rule",
           "Two or more enabled rules in this space search the same index patterns with the same query (and, for "
           "a threshold, new terms or indicator match rule, the same settings), under different names or rule "
@@ -803,6 +812,22 @@ def exception_findings(items: List[Dict[str, Any]], lists: int, limits: Dict[str
     return out
 
 
+def missing_list_findings(lists: List[Tuple[str, str]], missing: Dict[Tuple[str, str], str],
+                          space: str) -> List[Tuple[str, str, str, str]]:
+    """The exception lists a rule names (``rule_exceptions.lists_of``) that Kibana said at the last sync
+    don't exist (``rule_exceptions.missing_lists``). The cause is the list's id, so every rule naming it
+    is one thing to fix."""
+    out = []
+    for list_id, _ns in dict.fromkeys(lists):
+        if (space, list_id) in missing:
+            name = missing[(space, list_id)]
+            called = f'"{name}" ({list_id})' if name else list_id
+            out.append(("exception_list_missing", list_id, KNOWN["exception_list_missing"].severity,
+                        f"Kibana has no exception list {called}, which the rule names: at the last sync it answered "
+                        "that no list with that id exists, so the rule has no exceptions from it."))
+    return out
+
+
 def _as_day(value) -> Optional[Any]:
     """A date from a date, a datetime or ISO text; None for anything else."""
     if value is None or value == "":
@@ -975,24 +1000,51 @@ def _jbool(text: Optional[str]) -> bool:
     return value is True or (isinstance(value, str) and value.strip().lower() == "true")
 
 
-# Each rule's fields Rule Monitoring reads, from its JSON in one parse (_rule_row lays them out).
-_RULE_PATHS = ("execution_summary.last_execution", "index", "results", "timestamp_override", "updated_at", "interval",
-               "from", "timestamp_override_fallback_disabled", "id", "created_at", "severity", "rule_id", "name",
-               "exceptions_list", "type", "custom", "building_block_type", "data_view_id")
+# Each rule's values Rule Monitoring reads, from its facts (rule_facts): no rule's JSON is read. A row whose
+# facts aren't worked out yet reads the same values from its JSON (col_sql). _rule_row lays them out.
+def _flag_sql(path: str) -> str:
+    return f"COALESCE(lower(trim(json_extract_string({{raw}}, '$.{path}'))) = 'true', false)"
+
+
+_TYPE_SQL = known_sql("COALESCE({a}rule_type, '')", "COALESCE(json_extract_string({raw}, '$.type'), '')")
+
+
+_RULE_VALUES = (
+    col_sql("rule_last_run", "CAST(json_extract({raw}, '$.execution_summary.last_execution') AS VARCHAR)"),
+    col_sql("rule_index", "CAST(json_extract({raw}, '$.index') AS VARCHAR)"),
+    col_sql("rule_field_results", "CAST(json_extract({raw}, '$.results') AS VARCHAR)"),
+    col_sql("rule_timestamp_override", "json_extract_string({raw}, '$.timestamp_override')"),
+    col_sql("rule_updated", "json_extract_string({raw}, '$.updated_at')"),
+    col_sql("rule_interval", "json_extract_string({raw}, '$.interval')"),
+    col_sql("rule_from", "json_extract_string({raw}, '$.from')"),
+    col_sql("rule_override_fallback_off", _flag_sql("timestamp_override_fallback_disabled"), fact="COALESCE({col}, false)"),
+    col_sql("rule_object_id", "json_extract_string({raw}, '$.id')"),
+    col_sql("rule_created", "json_extract_string({raw}, '$.created_at')"),
+    col_sql("rule_severity", "json_extract_string({raw}, '$.severity')"),
+    known_sql("COALESCE(NULLIF({a}kibana_rule_id, ''), {a}rule_id)",
+              "COALESCE(NULLIF(json_extract_string({raw}, '$.rule_id'), ''), rule_id)"),
+    known_sql("COALESCE({a}name, '')", "COALESCE(json_extract_string({raw}, '$.name'), '')"),
+    col_sql("rule_exceptions", "CAST(json_extract({raw}, '$.exceptions_list') AS VARCHAR)"),
+    _TYPE_SQL,
+    col_sql("rule_custom", _flag_sql("custom"), fact="COALESCE({col}, false)"),
+    col_sql("rule_building_block", "COALESCE(json_extract_string({raw}, '$.building_block_type') <> '', false)",
+            fact="COALESCE({col}, false)"),
+    col_sql("rule_data_view", "json_extract_string({raw}, '$.data_view_id')"),
+)
 _RULES_SQL = ("SELECT rule_id, siem_id, space, COALESCE(enabled, 0) = 1 AS enabled, last_updated, "
-              + _json_fields(_RULE_PATHS) + " FROM detection_rules WHERE NOT COALESCE(deprecated, false)")
+              + ", ".join(_RULE_VALUES) + " FROM detection_rules WHERE NOT COALESCE(deprecated, false)")
 
 
-def _rule_row(rule_id, siem_id, space, enabled, last_updated, fields) -> tuple:
+def _rule_row(rule_id, siem_id, space, enabled, last_updated, last, idx, results, override, updated_at, interval,
+              lookback, fallback, kibana_id, created, severity, portable, name, exceptions, rtype, custom,
+              building_block, data_view) -> tuple:
     """A ``_RULES_SQL`` row as ``detect`` reads it: (rule_id, siem_id, space, enabled, last, index, results,
     timestamp_override, updated_at, last_updated, interval, from, fallback_disabled, kibana_id,
-    kibana_created, severity, validation_key, name, exceptions_list, type, custom, building_block, data_view_id)."""
-    (last, idx, results, override, updated_at, interval, lookback, fallback, kibana_id, created, severity,
-     portable, name, exceptions, rtype, custom, building_block, data_view) = fields or [None] * len(_RULE_PATHS)
-    return (rule_id, siem_id, space, enabled, last, idx, results, _jstr(override), _jstr(updated_at), last_updated,
-            _jstr(interval), _jstr(lookback), _jbool(fallback), _jstr(kibana_id), _jstr(created),
-            (_jstr(severity) or "low").lower(), _jstr(portable) or rule_id, _jstr(name) or "", exceptions,
-            _jstr(rtype) or "", _jbool(custom), bool(_jstr(building_block)), _jstr(data_view) or "")
+    kibana_created, severity, validation_key, name, exceptions_list, type, custom, building_block, data_view_id).
+    The run status, index patterns, field results and exception lists are JSON text."""
+    return (rule_id, siem_id, space, enabled, last, idx, results, override, updated_at, last_updated,
+            interval, lookback, bool(fallback), kibana_id, created, (severity or "low").lower(), portable, name,
+            exceptions, rtype, bool(custom), bool(building_block), data_view or "")
 
 # Changes to a rule a spike can follow, and those that switch it on (#69, #70).
 _CHANGE_ACTIONS = ("created", "edited", "enabled", "restored", "upstream_update", "moved", "new_rule_id",
@@ -1027,20 +1079,36 @@ def _rule_history(conn, siem_id: str, days: int = 120) -> Dict[Tuple[str, str], 
 
 # Duplicate detections (#78): what decides which events a rule matches, beside its type, language,
 # query and index patterns. Exceptions, schedule, severity and name don't.
-_MATCH_FIELDS = ("data_view_id", "filters", "saved_id", "threshold", "new_terms_fields", "history_window_start",
-                 "threat_index", "threat_query", "threat_mapping", "threat_language", "machine_learning_job_id",
-                 "anomaly_threshold", "event_category_override", "tiebreaker_field", "timestamp_field")
+_MATCH_FIELDS = MATCH_FIELDS          # one list, shared with each rule's match key (rule_facts)
 _DUPLICATE_PATHS = ("type", "language", "query", "index") + _MATCH_FIELDS
 _DUPLICATE_SQL = ("SELECT rule_id, space, name, " + _json_fields(_DUPLICATE_PATHS) + " FROM detection_rules "
                   "WHERE siem_id = ? AND COALESCE(enabled, 0) = 1 AND NOT COALESCE(deprecated, false)")
 
 
+# The enabled rules of a SIEM that could be one of several copies of a detection: those sharing their match
+# key (rule_facts.match_key) with another enabled rule in their space, and any whose facts aren't worked out
+# yet. Only these are read from their JSON, for what duplicate_findings says about them.
+_DUPLICATE_CANDIDATES_SQL = f"""
+    WITH live AS (SELECT rule_id, space, rule_match_key AS k,
+                         COALESCE(rule_facts_version, 0) >= {SINCE["rule_match_key"]} AS known
+                  FROM detection_rules
+                  WHERE siem_id = ? AND COALESCE(enabled, 0) = 1 AND NOT COALESCE(deprecated, false))
+    SELECT rule_id, space FROM live
+    WHERE NOT known OR (k IS NOT NULL AND (space, k) IN
+          (SELECT space, k FROM live WHERE known AND k IS NOT NULL GROUP BY space, k HAVING count(*) > 1))
+"""
+
+
 def _duplicate_rows(conn, siem_id: str, spaces: Set[str]) -> List[tuple]:
-    """The enabled rules of ``siem_id`` in ``spaces`` as ``duplicate_findings`` compares them: (rule_id,
-    space, name, type, language, query, index, *match fields), the index and match fields as JSON."""
+    """The enabled rules of ``siem_id`` in ``spaces`` that could be duplicates (_DUPLICATE_CANDIDATES_SQL), as
+    ``duplicate_findings`` compares them: (rule_id, space, name, type, language, query, index, *match fields),
+    the index and match fields as JSON."""
+    candidates = sorted((r, siem_id, sp) for r, sp in conn.execute(_DUPLICATE_CANDIDATES_SQL, [siem_id]).fetchall()
+                        if sp in spaces)
     out = []
-    for rule_id, space, name, fields in conn.execute(_DUPLICATE_SQL, [siem_id]).fetchall():
-        if space in spaces:
+    for at in range(0, len(candidates), _BATCH):
+        where, params = _among(candidates[at:at + _BATCH])
+        for rule_id, space, name, fields in conn.execute(_DUPLICATE_SQL + where, [siem_id, *params]).fetchall():
             rtype, language, query, index, *match = fields or [None] * len(_DUPLICATE_PATHS)
             out.append((rule_id, space, name, _jstr(rtype), _jstr(language), _jstr(query), index, *match))
     return out
@@ -1056,7 +1124,8 @@ def _norm_json(text) -> Any:
 
 def duplicate_findings(rows: List[tuple], links: Set[frozenset]) -> Dict[Tuple[str, str], Tuple[str, str]]:
     """Enabled rules in one space that match the same events (#78): the same type, language, query
-    (whitespace aside), index patterns (in any order) and the settings that decide what matches
+    (whitespace aside), index patterns (in any order; none at all, the space's default indexes, isn't an
+    empty list, every index: rule_facts.index_key) and the settings that decide what matches
     (``_MATCH_FIELDS``). ``rows`` are ``_DUPLICATE_SQL``'s; ``links`` the rule links, as frozensets of two
     ``(rule_id, space)``. A group whose rules are all linked to each other is kept on purpose (a copy
     linked when it was made, or given its own rule id), and isn't listed. ``{(rule_id, space): (cause,
@@ -1064,7 +1133,7 @@ def duplicate_findings(rows: List[tuple], links: Set[frozenset]) -> Dict[Tuple[s
     groups: Dict[Tuple[Any, ...], List[Tuple[str, str, str]]] = {}
     for rule_id, space, name, rtype, language, query, index, *match in rows:
         q = re.sub(r"\s+", " ", str(query or "")).strip()
-        idx = tuple(sorted(str(i) for i in (_json(index, []) or []) if i))
+        idx = index_key(_json(index, None))
         settings = tuple(_norm_json(m) for m in match)
         if not q and not any(settings):
             continue                      # nothing to say what it matches: not compared
@@ -1200,13 +1269,13 @@ def rule_patterns(conn, keys: Iterable[Tuple[str, str, str]]) -> Dict[Tuple[str,
     """The index patterns each rule searches, as ``detect`` reads them: its own, else those its fields
     were checked in (an ES|QL rule's FROM). ``{(rule_id, siem_id, space): [pattern]}``."""
     keys = sorted(set(keys))
+    ready(conn)
     out: Dict[Tuple[str, str, str], List[str]] = {}
     for at in range(0, len(keys), _BATCH):
         where, params = _among(keys[at:at + _BATCH])
-        for rule_id, siem_id, space, (idx, results) in (
-                (r, s, sp, f or (None, None)) for r, s, sp, f in conn.execute(
-                    "SELECT rule_id, siem_id, space, " + _json_fields(("index", "results"))
-                    + " FROM detection_rules WHERE true" + where, params).fetchall()):
+        for rule_id, siem_id, space, idx, results in conn.execute(
+                "SELECT rule_id, siem_id, space, " + _RULE_VALUES[1] + ", " + _RULE_VALUES[2]
+                + " FROM detection_rules WHERE true" + where, params).fetchall():
             rows = [r for r in _json(results, []) or [] if isinstance(r, list) and r]
             out[(rule_id, siem_id, space)] = ([str(p) for p in _json(idx, []) or [] if p]
                                               or sorted({str(r[0]) for r in rows}))
@@ -1230,6 +1299,7 @@ def detect(db, conn, scopes: Optional[Set[Tuple[str, str]]] = None,
     freshness_for = freshness_for or (lambda siem_id: data_freshness.DataFreshness(db, siem_id))
     field_data_for = field_data_for or (lambda siem_id: data_freshness.FieldData(db, siem_id))
     delay_for = delay_for or (lambda siem_id: data_freshness.IngestDelay(db, siem_id))
+    ready(conn)                                  # the facts' columns every rule is read from
     default_hours = data_freshness.default_hours(db, client_id)
     windows = data_freshness.windows(conn)
     from app.services import rule_alerts
@@ -1289,22 +1359,22 @@ def detect(db, conn, scopes: Optional[Set[Tuple[str, str]]] = None,
         try:
             entries = catalogue_for(siem_id).entries([str(p) for p in patterns if p])
         except Exception:
-            logger.warning("Could not read the field catalogue of SIEM %s", siem_id, exc_info=True)
+            logger.warning("Could not read the field catalogue of SIEM %s", siem_label(siem_id), exc_info=True)
             entries = {}
         try:
             newest = freshness_for(siem_id).entries([str(p) for p in patterns if p])
         except Exception:
-            logger.warning("Could not read the newest events of SIEM %s", siem_id, exc_info=True)
+            logger.warning("Could not read the newest events of SIEM %s", siem_label(siem_id), exc_info=True)
             newest = {}
         try:
             filled = field_data_for(siem_id).entries([str(p) for p in patterns if p])
         except Exception:
-            logger.warning("Could not read which fields have data on SIEM %s", siem_id, exc_info=True)
+            logger.warning("Could not read which fields have data on SIEM %s", siem_label(siem_id), exc_info=True)
             filled = {}
         try:
             delays = delay_for(siem_id).entries([str(p) for p in patterns if p])
         except Exception:
-            logger.warning("Could not read how late events arrive on SIEM %s", siem_id, exc_info=True)
+            logger.warning("Could not read how late events arrive on SIEM %s", siem_label(siem_id), exc_info=True)
             delays = {}
         # Each rule's alerts per day, and each space's (#68); its recent changes (#69, #70).
         alerts = rule_alerts.daily(conn, {(siem_id, sp) for _r, sp, *_x in parsed})
@@ -1323,6 +1393,7 @@ def detect(db, conn, scopes: Optional[Set[Tuple[str, str]]] = None,
         utc_now = datetime.now(timezone.utc).replace(tzinfo=None)
         from app.services import elastic_validator, rule_exceptions
         exception_items = rule_exceptions.items_by_list(conn, siem_id)    # the exception lists' items (#75)
+        missing_lists = rule_exceptions.missing_lists(conn, siem_id)      # those Kibana says don't exist
         elastic_checks = elastic_validator.problems_by_rule(conn, siem_id)   # Elastic's validator (#7)
         # The same detection deployed twice in one space (#78), over every enabled rule in it.
         try:
@@ -1332,7 +1403,7 @@ def detect(db, conn, scopes: Optional[Set[Tuple[str, str]]] = None,
                 if wanted(siem_id, space, rule_id):
                     add("duplicate_query", cause, siem_id, space, rule_id, KNOWN["duplicate_query"].severity, detail)
         except Exception:
-            logger.warning("Could not look for duplicate rules on SIEM %s", siem_id, exc_info=True)
+            logger.warning("Could not look for duplicate rules on SIEM %s", siem_label(siem_id), exc_info=True)
         # A space's alerts as analysts see them: a building block's are kept off Kibana's Alerts page (#125).
         building_blocks = {(sp, rule["kibana_id"]) for _r, sp, _e, _l, rule, *_x in parsed if rule["building_block"]}
         space_alerts: Dict[str, Dict[Any, int]] = {}
@@ -1344,8 +1415,7 @@ def detect(db, conn, scopes: Optional[Set[Tuple[str, str]]] = None,
                 total[day] = total.get(day, 0) + n
 
         def hours_for(pattern: str, siem_id: str = siem_id) -> int:
-            own = windows.get((siem_id, pattern))
-            return own["hours"] if own else default_hours
+            return data_freshness.window_of(windows, default_hours, siem_id, pattern)
 
         for rule_id, space, enabled, last, rule, updated_at, last_updated in parsed:
             kibana = still_searched(kibana_findings(last), rule) if enabled else []
@@ -1380,6 +1450,8 @@ def detect(db, conn, scopes: Optional[Set[Tuple[str, str]]] = None,
             if lists:
                 for issue, cause, severity, detail in exception_findings(
                         rule_exceptions.iter_rule_items(lists, exception_items, space, utc_now), len(lists), limits, utc_now):
+                    add(issue, cause, siem_id, space, rule_id, severity, detail)
+                for issue, cause, severity, detail in missing_list_findings(lists, missing_lists, space):
                     add(issue, cause, siem_id, space, rule_id, severity, detail)
             if enabled and limits.get("validation_stale"):     # #77, when the client turns it on
                 checked = validations.get(str(rule["validation_key"])) or validations.get(rule["name"])
@@ -1456,7 +1528,7 @@ def detect(db, conn, scopes: Optional[Set[Tuple[str, str]]] = None,
     for rule_id, siem_id, space, name in conn.execute(
             f"SELECT rule_id, siem_id, space, name FROM detection_rules WHERE NOT COALESCE(deprecated, false) "
             f"AND name <> trim(name) AND trim(name) <> '' AND NOT {PREBUILT_SQL} "
-            f"AND COALESCE(json_extract_string(raw_data, '$.type'), '') <> 'wazuh'").fetchall():
+            f"AND {_TYPE_SQL} <> 'wazuh'").fetchall():
         if wanted(siem_id, space, rule_id):
             add("name_spaces", "", siem_id, space, rule_id, KNOWN["name_spaces"].severity,
                 f'Named "{name}" in Kibana.')
@@ -1772,10 +1844,10 @@ def refresh_tenant(db, client_id: str, scopes: Optional[Iterable[Tuple[str, str]
         with tenant_context_for(client_id), db.get_connection() as conn:
             counts = refresh(db, conn, set(scopes) if scopes is not None else None,
                              set(rule_keys) if rule_keys is not None else None, client_id=client_id)
-        logger.info("Rule issues for client %s: %s", client_id, counts)
+        logger.info("Rule issues for client %s: %s", client_label(client_id), counts)
         return counts
     except Exception as exc:
-        logger.exception("Could not record rule issues for client %s", client_id)
+        logger.exception("Could not record rule issues for client %s", client_label(client_id))
         sync_runs.step_failed("Rule Monitoring", exc)
         return None
 
@@ -1827,7 +1899,7 @@ def freshness(db, client_id: str, now: Optional[datetime] = None) -> Dict[str, A
             out["at"] = max((synced[p] for p in pairs if synced.get(p)), default=None)
             out["stale"] = len(stale(conn, pairs, now))
     except Exception:
-        logger.warning("Could not work out when client %s last synced", client_id, exc_info=True)
+        logger.warning("Could not work out when client %s last synced", client_label(client_id), exc_info=True)
     return out
 
 
@@ -1943,7 +2015,7 @@ def failed_steps(client_id: Optional[str], destinations: Iterable[Tuple[str, str
     try:
         run = sync_runs.last_finished_rule_sync(client_id)
     except Exception:
-        logger.warning("Could not read the last sync of client %s", client_id, exc_info=True)
+        logger.warning("Could not read the last sync of client %s", client_label(client_id), exc_info=True)
         return []
     steps = {s["step"]: s["error"] for s in ((run or {}).get("detail") or {}).get("steps_failed") or []}
     if not steps:

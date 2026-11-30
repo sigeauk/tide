@@ -1,0 +1,25 @@
+{#
+  A client's Assigned users › a user's ⋮ › Edit roles (api.management.client_user_roles_dialog): their roles
+  on this client, ticked. Save puts the ticked ones (update_client_user_role), which redraws Assigned users
+  and closes the dialog. Only a super admin grants Support and Sim Admin.
+  Context: client, target (their users row), all_roles, checked, may_support, box_id.
+#}
+{% from "macros/modal.html" import close_button %}
+<div class="modal-overlay" data-click="backdrop.remove">
+    <div class="modal-content modal-sm" data-stop-click role="dialog" aria-modal="true" aria-labelledby="user-roles-title">
+        <div class="modal-header">
+            <h3 class="modal-title" id="user-roles-title">Edit roles</h3>
+            {{ close_button('data-click="modal.remove"', 'Cancel') }}
+        </div>
+        <form name="Save Roles" hx-put="/api/management/clients/{{ client.id }}/users/{{ target.id }}/role"
+              hx-target="#client-users-section" hx-swap="innerHTML" class="stack gap-ms">
+            <p class="text-secondary m-0"><strong>{{ target.username }}</strong>'s roles on <strong>{{ client.name }}</strong>.
+                They can do whatever any of them allows there.</p>
+            {% include "partials/client_assign_roles.html" %}
+            <div class="modal-actions">
+                <button name="Cancel" type="button" class="btn btn-secondary" data-click="modal.remove">Cancel</button>
+                <button name="Save" type="submit" class="btn btn-primary">Save</button>
+            </div>
+        </form>
+    </div>
+</div>

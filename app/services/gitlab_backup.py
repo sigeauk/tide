@@ -46,6 +46,8 @@ from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from app.services import gitlab, rule_exceptions
 
+from app.log import client_label
+
 logger = logging.getLogger(__name__)
 
 # Rule fields that change when nothing about the rule has (Kibana's bookkeeping, run results), and
@@ -326,7 +328,7 @@ def _run_held(db, client_id: str, link: Dict[str, Any], destinations, trigger: s
     except gitlab.GitLabError as exc:
         result = {"status": "failed", "message": str(exc)}
     except Exception as exc:  # noqa: BLE001 - kept on the run; the sync carries on
-        logger.exception("Backup to GitLab failed for client %s", client_id)
+        logger.exception("Backup to GitLab failed for client %s", client_label(client_id))
         result = {"status": "failed", "message": f"{type(exc).__name__}: {str(exc)[:200]}"}
     with db.get_connection() as conn:
         if result["status"] == "failed":

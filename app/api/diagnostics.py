@@ -4,6 +4,7 @@
                                     the checks ready to run, look-ups. GET /diagnostics redirects there.
   GET /api/diagnostics/run          run one check or all of them, for one client or every client
   GET /api/diagnostics/lookup       everything TIDE holds for a rule, user or destination
+  GET /api/diagnostics/sync-runs/{id}/steps   a sync's steps and how long each took
   GET/POST /api/diagnostics/fix/... preview, apply and undo a fix (app.services.diagnostic_fixes)
   POST /api/diagnostics/clients/{id}/fixes   a client's Allow diagnostic fixes switch (super admins)
   POST /api/diagnostics/access      grant or revoke Platform Admin or Support (super admins)
@@ -93,6 +94,7 @@ def page_diagnostics(request: Request, db: DbDep, user: CurrentUser, client_id: 
         "checks": scope.checks, "clients": scope.clients, "lookup_kinds": scope.lookup_kinds,
         **_fix_context(db, scope), **(_access_context(db, user, scope) if scope.full else {}),
         "sync_runs": _sync_activity(scope), "active_client_id": client_id,   # active_client is the switcher's client (base context)
+        "memory": diagnostics.memory(db) if scope.full else None,            # the host's: super admins only
     })
 
 
@@ -105,6 +107,20 @@ def _sync_activity(scope: Scope, limit: int = 50) -> List[Dict]:
     for r in runs:
         r["client"] = names.get(r["client_id"], "—" if not r["client_id"] else r["client_id"])
     return runs
+
+
+@router.get("/api/diagnostics/sync-runs/{run_id}/steps", response_class=HTMLResponse)
+def sync_run_steps(request: Request, run_id: str, db: DbDep, user: RequireUser, client_id: ActiveClient):
+    """A sync run's steps and how long each took (Sync activity's Took opens it), for a run of a client
+    this user may diagnose. Changes nothing."""
+    from app.services import sync_runs
+    scope = _required(db, user, client_id)
+    names = {c["id"]: c["name"] for c in scope.clients}
+    run = sync_runs.get(run_id)
+    if not run or not (scope.full or run.get("client_id") in names):
+        raise HTTPException(status_code=404, detail="That sync isn't one you can see.")
+    return request.app.state.templates.TemplateResponse(request, "partials/diagnostics_sync_steps.html", {
+        "run": run, "client": names.get(run.get("client_id"), "every client"), "steps": sync_runs.steps_of(run)})
 
 
 def _access_context(db, user, scope: Scope, result: Optional[Dict] = None) -> Dict:

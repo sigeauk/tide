@@ -5,7 +5,7 @@
 {% from "macros/help.html" import help_button with context %}
 {% from "components/ui/loading_state.html" import loading_state %}
 {% from "components/ui/breadcrumb.html" import breadcrumb %}
-{% from "components/window_ui.html" import section_head %}
+{% from "components/window_ui.html" import section_head, section_title %}
 
 {% block title %}{{ client.name }} | Clients | TIDE{% endblock %}
 
@@ -109,14 +109,26 @@
 
 {% call tab_panel('users') %}
     {% call section('users', 'Assigned users', 'client-users') %}{% include "partials/client_users.html" %}{% endcall %}
-    {# Role Templates: what each role may read and change on this client (per tenant) #}
+    {# Role Templates (app/services/permissions.py): what each role may open and change on this client, group
+       by group; its ⋮ resets them to the install-wide defaults (Settings → Management → Role defaults). #}
     <section class="card card-padded card-mb sys-section" id="client-role-templates-card" data-fold="role-templates" aria-label="Role Templates">
-        {{ section_head('Role Templates', 'lock') }}
+        <div class="sys-section__head">
+            {{ section_title('Role Templates', 'lock') }}
+            <div class="rh-more" data-more>
+                {{ more_button('Role Templates actions', title='Reset to defaults', attrs='name="Role Templates Actions"') }}
+                <div class="rh-more__menu" role="menu" hidden>
+                    <button name="Reset To Defaults" type="button" role="menuitem" class="rh-more__item"
+                            hx-get="/api/management/clients/{{ client.id }}/permissions/reset"
+                            hx-target="#modal-container" hx-swap="innerHTML">
+                        {{ icon('rotate-ccw', '15') }}<span>Reset to defaults</span>
+                    </button>
+                </div>
+            </div>
+        </div>
         <div class="sys-section__body">
             <p class="text-secondary text-sm mt-0 mb-ms">
-                Read / write capabilities for each role <strong>in {{ client.name }}</strong>.
-                Changes apply only to this tenant; users assigned the same role in another
-                client will continue to use that client's template. ADMIN always has full access.
+                What each role can open and change <strong>in {{ client.name }}</strong>, group by group. A role
+                in another client follows that client's Role Templates. A change applies from the user's next page.
             </p>
             <div name="Open Permissions" id="client-role-templates"
                  hx-get="/api/management/clients/{{ client.id }}/permissions"

@@ -1,7 +1,7 @@
 {#
   What a simulation set up in its client's TIDE (client.objects: its destination, baselines, systems and
-  threat actors, each linked while it is there) and the problems it met. Out of band (``oob``) when
-  simulation_live sends it.
+  threat actors, each linked while it is there), each kind beside its name, and the problems it met.
+  Out of band (``oob``) when simulation_live sends it.
 #}
 {% from "macros/icons.html" import icon %}
 <div id="sim-intide-{{ s.id }}"{% if oob %} hx-swap-oob="true"{% endif %}>
@@ -11,11 +11,13 @@
     {% for o in made %}
     <li>
         <span class="text-secondary">{{ {'destination': 'Destination', 'baseline': 'Baseline', 'system': 'System', 'actor': 'Threat actor'}[o.kind] }}</span>
+        <span>
         {% if o.state == 'made' and o.kind == 'system' %}<a href="/systems/{{ o.object_id }}">{{ o.name }}</a>
         {% elif o.state == 'made' and o.kind == 'actor' %}<a href="/threats?search={{ ('"' ~ o.name ~ '"') | urlencode }}">{{ o.name }}</a>
         {% elif o.state == 'made' and o.kind == 'baseline' %}<a href="/baselines?baseline_id={{ o.object_id | urlencode }}&group=baseline">{{ o.name }}</a>
         {% else %}{{ o.name }}{% endif %}
         {% if o.state == 'removed' %}<span class="text-secondary text-sm">removed</span>{% endif %}
+        </span>
     </li>
     {% endfor %}
 </ul>

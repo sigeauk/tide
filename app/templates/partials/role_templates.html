@@ -1,0 +1,58 @@
+{#
+  Role Templates (app/services/permissions.py): what each role may open and change, group by group.
+  A client's (its page → Users, api.management.get_client_permissions) or the install-wide defaults new
+  clients start with (Settings → Management → Role defaults). ENGINEER, ANALYST and SIM ADMIN choose
+  None / Read / Read & write per group, saved on change; ADMIN and SUPPORT are set by TIDE, as are the
+  rows under "Set by TIDE". Context: roles ({id, name, label, locked}), groups, access ({(role, group):
+  access}), fixed, labels, post_url, target_id.
+#}
+<div id="{{ target_id }}">
+    <table class="mapping-table">
+        <thead><tr>
+            <th>Group</th>
+            {% for r in roles %}<th class="text-center"{% if r.locked %} title="{{ r.locked }}"{% endif %}>{{ r.label }}</th>{% endfor %}
+        </tr></thead>
+        <tbody>
+            {% for g in groups %}
+            <tr>
+                <td>
+                    <div class="fw-500">{{ g.name }}</div>
+                    <div class="text-muted fs-xs">{{ g.covers }}</div>
+                </td>
+                {% for r in roles %}
+                <td class="text-center">
+                    {% if r.name == 'ADMIN' %}
+                    <span class="text-muted" title="{{ r.locked }}">Full access</span>
+                    {% elif r.locked %}
+                    <span class="text-muted" title="{{ r.locked }}">None</span>
+                    {% else %}
+                    {% set a = access.get((r.name, g.key), 'none') %}
+                    <select name="access" aria-label="{{ r.label }}: {{ g.name }}"
+                            title="{% if g.write %}Read & write also lets {{ r.label }} {{ g.write }}{% else %}{{ g.name }} has nothing to change{% endif %}"
+                            hx-post="{{ post_url }}" hx-trigger="change"
+                            hx-vals='{{ {"role_id": r.id, "group": g.key} | tojson }}'
+                            hx-target="#{{ target_id }}" hx-swap="outerHTML">
+                        {% for value, text in labels.items() if value != 'write' or g.writes %}
+                        <option value="{{ value }}"{% if value == a %} selected{% endif %}>{{ text }}</option>
+                        {% endfor %}
+                    </select>
+                    {% endif %}
+                </td>
+                {% endfor %}
+            </tr>
+            {% endfor %}
+            <tr><td colspan="{{ roles | length + 1 }}" class="table-group-row">Set by TIDE</td></tr>
+            {% for name, covers, held in fixed %}
+            <tr>
+                <td>
+                    <div class="fw-500">{{ name }}</div>
+                    <div class="text-muted fs-xs">{{ covers }}</div>
+                </td>
+                {% for r in roles %}
+                <td class="text-center"><span class="text-muted">{{ held.get(r.name, 'None') }}</span></td>
+                {% endfor %}
+            </tr>
+            {% endfor %}
+        </tbody>
+    </table>
+</div>

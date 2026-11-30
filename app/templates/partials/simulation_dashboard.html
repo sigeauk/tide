@@ -4,14 +4,14 @@
   question went, and (for the Sim Admin) the rules' alerts. On the Simulations page
   (api.simulations.simulation_dashboard) and, for a player, on Simulation (player_dashboard, player
   true, me: them). Asked for again (poll_url, into target) every 15 s while the simulation runs; its
-  sections stay folded as they were left (its own data-fold-store, the page's key). A question is its
-  number, its words on hover.
+  sections stay folded as they were left (its own data-fold-store, the page's key). The scores and the
+  board side by side, the rest across (.sim-dash). A question is its number, its words on hover.
 #}
 {% from "macros/icons.html" import icon %}
 {% from "components/window_ui.html" import section_head %}
 {% set s = sim %}
-<div data-fold-store="{{ 'tide.simulationFolds' if player else 'tide.simulationsFolds' }}"{% if live %} hx-get="{{ poll_url }}" hx-trigger="every 15s" hx-target="{{ target }}" hx-swap="innerHTML"{% endif %}>
-<div class="metrics-grid mb-lg">
+<div data-fold-store="{{ 'tide.simulationFolds' if player else 'tide.simulationsFolds' }}"{% if live %} hx-get="{{ poll_url }}" hx-trigger="every 15s" hx-target="{{ target }}" hx-swap="innerHTML"{% endif %} class="sim-dash">
+<div class="metrics-grid">
     <div class="metric-card">
         <div class="metric-label">{{ icon('activity', '16') }} State</div>
         <div class="metric-value fs-lg">{% include "partials/simulation_state.html" %}</div>
@@ -30,7 +30,7 @@
     </div>
 </div>
 
-<section class="card card-padded card-mb sys-section" data-fold="dash-scores" aria-label="Scores over time">
+<section class="card card-padded sys-section sim-dash__scores" data-fold="dash-scores" aria-label="Scores over time">
     {{ section_head('Scores over time', 'chart-column') }}
     <div class="sys-section__body">
         {% if chart %}
@@ -68,29 +68,29 @@
     </div>
 </section>
 
-<section class="card card-padded card-mb sys-section" data-fold="dash-board" aria-label="Board">
+<section class="card card-padded sys-section sim-dash__board" data-fold="dash-board" aria-label="Board">
     {{ section_head('Board', 'users') }}
     <div class="sys-section__body">
         {% include "partials/simulation_board.html" %}
     </div>
 </section>
 
-<section class="card card-padded card-mb sys-section" data-fold="dash-questions" aria-label="Questions">
+<section class="card card-padded sys-section" data-fold="dash-questions" aria-label="Questions">
     {{ section_head('Questions', 'book-open', items | length) }}
     <div class="sys-section__body">
         {% if items %}
         <div class="sys-table-wrap">
         {% set several = items | map(attribute='0.id') | unique | list | length > 1 %}
         <table class="rules-table sim-qtable">
-            <thead><tr><th>Question</th><th>Solved by</th><th>First</th><th>Hints</th><th>Wrong answers</th></tr></thead>
+            <thead><tr><th>Question</th><th class="text-right">Solved by</th><th>First</th><th class="text-right">Hints</th><th class="text-right">Wrong answers</th></tr></thead>
             <tbody>
             {% for sc, q, st in items %}
-                <tr>
+                <tr class="rule-row">
                     <td class="sim-qtable__n" title="{{ q.text | md | striptags }}">{% if several %}<span class="text-secondary">{{ sc.title or sc.label }}</span> {% endif %}{{ q.n }}</td>
-                    <td>{{ st.solved or 0 }} of {{ players }}</td>
+                    <td class="text-right">{{ st.solved or 0 }} of {{ players }}</td>
                     <td>{% if st.first %}{{ st.first }} <span class="text-secondary text-sm">{{ st.first_at.strftime('%H:%M:%S') }}</span>{% else %}—{% endif %}</td>
-                    <td>{{ st.hints or 0 }}</td>
-                    <td>{{ st.wrong or 0 }}</td>
+                    <td class="text-right">{{ st.hints or 0 }}</td>
+                    <td class="text-right">{{ st.wrong or 0 }}</td>
                 </tr>
             {% endfor %}
             </tbody>
@@ -103,16 +103,16 @@
 </section>
 
 {% if not player %}
-<section class="card card-padded card-mb sys-section" data-fold="dash-rules" aria-label="Rules">
+<section class="card card-padded sys-section" data-fold="dash-rules" aria-label="Rules">
     {{ section_head('Rules', 'shield-alert', rules | length) }}
     <div class="sys-section__body">
         {% if rules %}
         <div class="sys-table-wrap">
-        <table class="rules-table">
+        <table class="rules-table sim-rules">
             <thead><tr><th>Rule</th><th>Alerts</th></tr></thead>
             <tbody>
             {% for r in rules %}
-                <tr><td>{{ r.name }}</td><td>{{ r.alerts if r.alerts is not none else ('counted when it ends' if s.state != 'ended' else '—') }}</td></tr>
+                <tr class="rule-row"><td class="rt-name">{{ r.name }}</td><td>{{ r.alerts if r.alerts is not none else ('counted when it ends' if s.state != 'ended' else '—') }}</td></tr>
             {% endfor %}
             </tbody>
         </table>

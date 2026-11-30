@@ -45,7 +45,7 @@ def review_update(request: Request, rule_id: str, db: DbDep, user: CurrentUser, 
     info = rule_updates.review(db, client_id, (rule_id, siem_id, space))
     dest_name = next((s.get("name") for s in db.get_client_siems(client_id) or []
                       if s.get("id") == siem_id and str(s.get("space") or "default") == space), space)
-    can_apply = not user or user.can_write("page:rules")
+    can_apply = not user or user.can_write("rules")
     status = info.get("status")
     can_unlink = can_apply and bool(status and status["origin"] in ("elastic", "sigma") and not status["prebuilt"])
     return request.app.state.templates.TemplateResponse(

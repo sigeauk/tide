@@ -54,7 +54,7 @@ class User(BaseModel):
     groups: List[str] = Field(default_factory=list)
     auth_provider: str = "keycloak"  # 'keycloak' or 'local'
     is_active: bool = True
-    is_superadmin: bool = False  # Maps from Keycloak `superadmin` group; bypasses tenant role checks.
+    is_superadmin: bool = False  # Platform Admin, granted in TIDE only (#133); bypasses tenant role checks.
     permissions: Dict[str, Dict[str, bool]] = Field(default_factory=dict)
 
     # Multi-tenant fields

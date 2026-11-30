@@ -24,11 +24,13 @@
               class="sys-dialog__form">
             <p class="rule-help">They can answer its questions from now on, and see Simulation in their sidebar.</p>
             {% if error %}<p class="inline-error">{{ error }}</p>{% endif %}
-            {% for u in users %}
-            <label class="role-checkbox sim-choice">
-                <input type="checkbox" name="players" value="{{ u.id }}"> <span>{{ u.full_name or u.username }} <span class="text-secondary text-sm">{{ u.username }}</span></span>
-            </label>
-            {% endfor %}
+            <div class="sim-start__list">
+                {% for u in users %}
+                <label class="role-checkbox sim-choice">
+                    <input type="checkbox" name="players" value="{{ u.id }}"> <span>{{ u.full_name or u.username }} <span class="text-secondary text-sm">{{ u.username }}</span></span>
+                </label>
+                {% endfor %}
+            </div>
             <div class="modal-actions">
                 <button name="Cancel" type="button" class="btn btn-secondary" data-rm-close>Cancel</button>
                 <button name="Add Players" type="submit" class="btn btn-primary">{{ icon('user-plus', '15') }} Add players</button>

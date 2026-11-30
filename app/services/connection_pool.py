@@ -22,14 +22,34 @@ Design — Plan §3 (4.1.0):
     * ``acquire(db_path)`` is a context manager. On exit the connection
       goes back to the queue if there is room; otherwise it is closed.
     * No third-party dependencies (air-gap constraint).
+
+Nothing is left open on a connection (7.1.5):
+    DuckDB keeps a transaction open on a connection for as long as a result
+    on it has rows not fetched: after ``execute(...).fetchone()``, even of
+    a one-row result, or an ``execute`` of a query whose result is never
+    read. While any connection of a database is inside a transaction, no
+    checkpoint runs on that database, so what a sync writes stays in its
+    WAL and in memory, and the file grows when it is checkpointed at last.
+    So:
+    * ``fetchone`` reads a little ahead (``_AHEAD`` rows): a result that
+      short is read whole there and then, which ends its transaction. The
+      caller gets the same rows, one at a time, as before.
+    * As a connection goes back to the pool, whatever is still open on it
+      is ended: a longer result left half-read, a query never read, or a
+      transaction begun and never committed (rolled back, with a warning:
+      that one is a bug in the caller).
+    * A connection used after its ``with`` block ended raises: by then it
+      may be another request's.
 """
 
 from __future__ import annotations
 
 import logging
 import os
+import re
 import threading
-from collections import OrderedDict
+import traceback
+from collections import OrderedDict, deque
 from contextlib import contextmanager
 from queue import Empty, Queue
 from typing import Optional
@@ -67,47 +87,193 @@ class _Slot:
         self.lock = threading.Lock()
 
 
+# Statements DuckDB runs to the end at once: what they give back (a count, nothing) is already whole, so
+# they leave no transaction open. Any other statement (SELECT, WITH, SHOW, DESCRIBE, PRAGMA, …) is read as
+# a stream, and its transaction stays open until its last row is fetched.
+_NO_STREAM = frozenset((
+    "INSERT", "UPDATE", "DELETE", "MERGE", "TRUNCATE", "CREATE", "ALTER", "DROP", "COMMENT", "SET", "RESET",
+    "CHECKPOINT", "FORCE", "VACUUM", "ANALYZE", "ATTACH", "DETACH", "USE", "INSTALL", "LOAD", "COPY", "EXPORT",
+    "IMPORT", "BEGIN", "START", "COMMIT", "END", "ROLLBACK", "ABORT"))
+_BEGINS = frozenset(("BEGIN", "START"))
+_ENDS = frozenset(("COMMIT", "END", "ROLLBACK", "ABORT"))
+# Ways of fetching a whole result at once, which reads it to its end.
+_WHOLE = frozenset(("df", "fetchdf", "fetch_df", "fetchnumpy", "arrow", "fetch_arrow_table", "pl"))
+_AHEAD = 256        # rows fetchone reads ahead: a result shorter than this is read whole at its first row
+_FIRST_WORD = re.compile(r"(?:\s+|--[^\n]*(?:\n|$)|/\*.*?\*/|\()*([A-Za-z]+)", re.S)
+
+USED_AFTER = ("This database connection was used after its 'with' block ended. It went back to the pool then, and "
+              "may be another request's by now: read what you need from it inside the block.")
+ROWS_TAKEN = ("Rows of this result were already fetched one at a time, so the whole of it can't be fetched as a "
+              "frame: fetch it one way or the other.")
+
+
+def _first_word(statement) -> str:
+    """A statement's first keyword, in capitals: past any white space, comments and opening brackets.
+    '' when it isn't text or has none."""
+    found = _FIRST_WORD.match(statement) if isinstance(statement, str) else None
+    return found.group(1).upper() if found else ""
+
+
 class _InstrumentedDuckDBConnection:
     """Proxy that preserves DuckDB chaining while capturing query spans. A DuckDB fatal error is
-    passed to db_fatal here, even when the caller goes on to catch it."""
+    passed to db_fatal here, even when the caller goes on to catch it.
 
-    __slots__ = ("_conn", "_path")
+    It also sees to it that nothing stays open on the connection (the module's docstring says why):
+    ``fetchone`` and ``fetchmany`` read a short result whole, it knows whether a result or a transaction may
+    still be open (``_settle``, as the pool takes the connection back), and once given back it refuses to be
+    used."""
+
+    __slots__ = ("_conn", "_path", "_unread", "_stream", "_begun", "_ahead", "_taken", "_released")
 
     def __init__(self, conn: duckdb.DuckDBPyConnection, db_path: str = "") -> None:
         self._conn = conn
         self._path = db_path
+        self._unread = False        # the last statement's result may have rows not fetched yet
+        self._stream = False        # ... and DuckDB keeps a transaction open while it has
+        self._begun = False         # a transaction was begun and not ended
+        self._ahead: deque = deque()    # rows fetchone or fetchmany read ahead, not handed out yet
+        self._taken = False         # rows of this result were handed out by fetchone or fetchmany
+        self._released = False      # given back to the pool
+
+    def _usable(self) -> None:
+        if self._released:
+            raise RuntimeError(USED_AFTER)
+
+    def _ran(self, statement, ok: bool = True) -> None:
+        """Note the statement just run: its result is the one to read now, and it may begin or end a transaction."""
+        word = _first_word(statement)
+        self._ahead.clear()
+        self._taken = False
+        self._unread = ok
+        self._stream = ok and word not in _NO_STREAM
+        if word in _BEGINS and ok:
+            self._begun = True
+        elif word in _ENDS and ok:
+            self._begun = False
 
     def execute(self, *args, **kwargs):
+        self._usable()
         statement = args[0] if args else kwargs.get("query", "")
         with capture_duckdb_span(statement):
             try:
                 self._conn.execute(*args, **kwargs)
             except Exception as exc:
+                self._ran(statement, ok=False)
                 db_fatal.handle(self._path, exc)
                 raise
+        self._ran(statement)
         return self
 
     def executemany(self, *args, **kwargs):
+        self._usable()
         statement = args[0] if args else kwargs.get("query", "")
         with capture_duckdb_span(statement):
             try:
                 self._conn.executemany(*args, **kwargs)
             except Exception as exc:
+                self._ran(statement, ok=False)
                 db_fatal.handle(self._path, exc)
                 raise
+        self._ran(statement)
         return self
 
     def sql(self, *args, **kwargs):
+        self._usable()
         statement = args[0] if args else kwargs.get("query", "")
         with capture_duckdb_span(statement):
             try:
-                return self._conn.sql(*args, **kwargs)
+                out = self._conn.sql(*args, **kwargs)
             except Exception as exc:
                 db_fatal.handle(self._path, exc)
                 raise
+        # A query comes back as a relation, which runs only when it is fetched and is then read whole; any
+        # other statement has run by now, so one that begins or ends a transaction is noted.
+        word = _first_word(statement)
+        if word in _BEGINS:
+            self._begun = True
+        elif word in _ENDS:
+            self._begun = False
+        return out
+
+    # ── reading a result ────────────────────────────────────────────────
+    def _read(self, size: int) -> list:
+        """Up to ``size`` more rows. Fewer than asked for is the end of the result, and of its transaction."""
+        rows = self._conn.fetchmany(size)
+        if len(rows) < size:
+            self._unread = False
+        return rows
+
+    def fetchone(self):
+        """The next row, or None: as DuckDB's, but reading ``_AHEAD`` rows at a time, so a result shorter than
+        that is read to its end here and holds no transaction open afterwards."""
+        self._usable()
+        if not self._ahead and self._unread:
+            self._ahead.extend(self._read(_AHEAD))
+        if not self._ahead:
+            return None
+        self._taken = True
+        return self._ahead.popleft()
+
+    def fetchmany(self, size: int = 1) -> list:
+        self._usable()
+        rows = [self._ahead.popleft() for _ in range(min(int(size), len(self._ahead)))]
+        if len(rows) < size and self._unread:
+            rows.extend(self._read(max(int(size) - len(rows), _AHEAD)))
+            while len(rows) > size:
+                self._ahead.appendleft(rows.pop())
+        if rows:
+            self._taken = True
+        return rows
+
+    def fetchall(self) -> list:
+        self._usable()
+        rows = list(self._ahead)
+        self._ahead.clear()
+        if self._unread:
+            rows.extend(self._conn.fetchall())
+            self._unread = False
+        return rows
 
     def __getattr__(self, name):
-        return getattr(self._conn, name)
+        self._usable()
+        attr = getattr(self._conn, name)
+        if name in _WHOLE:
+            if self._taken:
+                raise RuntimeError(ROWS_TAKEN)
+
+            def whole(*args, **kwargs):
+                out = attr(*args, **kwargs)
+                self._unread = False
+                return out
+            return whole
+        if name in ("begin", "commit", "rollback"):
+            def transaction(*args, **kwargs):
+                out = attr(*args, **kwargs)
+                self._begun = name == "begin"
+                return out
+            return transaction
+        return attr
+
+    # ── going back to the pool ──────────────────────────────────────────
+    def _settle(self) -> Optional[str]:
+        """End what the caller left open, as the connection goes back to the pool, and refuse any later use.
+        Returns None when nothing was open (most of the time: nothing is run), "result" when a result left
+        unread was closed, "transaction" when a transaction begun and never ended was rolled back, and
+        "failed" when it couldn't be ended (the pool closes the connection instead).
+
+        One ROLLBACK does all of it: it ends a transaction that was begun, and where none was, DuckDB refuses
+        it but has by then closed the unread result and the transaction it kept open."""
+        self._released = True
+        self._ahead.clear()
+        if not (self._begun or (self._unread and self._stream)):
+            return None
+        try:
+            self._conn.execute("ROLLBACK")
+        except duckdb.TransactionException:
+            return "result"         # no transaction had been begun: only a result was open
+        except Exception:  # noqa: BLE001 - the pool closes it
+            return "failed"
+        return "transaction"
 
     def __enter__(self):
         return self
@@ -117,6 +283,15 @@ class _InstrumentedDuckDBConnection:
         if exit_method is None:
             return False
         return exit_method(exc_type, exc, tb)
+
+
+def _caller() -> str:
+    """Where the connection being given back was used: the nearest frames outside the pool, the database
+    service's own connection helpers and contextlib, innermost last."""
+    skip = (os.sep + "contextlib.py", os.sep + "connection_pool.py")
+    frames = [f for f in traceback.extract_stack(limit=14)
+              if not f.filename.endswith(skip) and f.name not in ("get_connection", "get_shared_connection")]
+    return " > ".join(f"{os.path.basename(f.filename)}:{f.lineno} {f.name}" for f in frames[-3:]) or "unknown"
 
 
 class ConnectionPool:
@@ -131,6 +306,10 @@ class ConnectionPool:
         self.hits: int = 0
         self.misses: int = 0
         self.evictions: int = 0
+        # What connections came back with still open, and had ended (_InstrumentedDuckDBConnection._settle):
+        # results left unread, and transactions begun and never ended (each of those is a caller's bug).
+        self.results_closed: int = 0
+        self.transactions_rolled_back: int = 0
 
     # ---- internal helpers --------------------------------------------------
 
@@ -203,8 +382,10 @@ class ConnectionPool:
         Behaviour:
           * Try to reuse an idle connection from the slot's queue (hit).
           * Otherwise open a fresh one (miss).
-          * On exit, return the connection to the queue if there is
-            room; else close it.
+          * On exit, end whatever the caller left open on it (a result
+            not read to its end, a transaction never committed), then
+            return the connection to the queue if there is room; else
+            close it. The object the caller held refuses any later use.
           * On any exception during use we close the connection rather
             than recycling it — DuckDB does not document recoverability
             from arbitrary exceptions and a poisoned connection would
@@ -227,14 +408,29 @@ class ConnectionPool:
             self.misses += 1
 
         poisoned = False
+        held = _InstrumentedDuckDBConnection(conn, db_path)
         try:
-            yield _InstrumentedDuckDBConnection(conn, db_path)
+            yield held
         except Exception as exc:
             poisoned = True
             db_fatal.handle(db_path, exc)
             raise
         finally:
             if conn is not None:
+                if not poisoned:
+                    left = held._settle()
+                    if left == "result":
+                        self.results_closed += 1
+                    elif left == "transaction":
+                        self.transactions_rolled_back += 1
+                        logger.warning(
+                            "A database connection came back with a transaction begun and never committed; it was "
+                            "rolled back, so what it wrote is not kept. Database %s, used by: %s",
+                            os.path.basename(db_path), _caller())
+                    elif left == "failed":
+                        poisoned = True
+                else:
+                    held._released = True
                 if poisoned:
                     try:
                         conn.close()
@@ -272,6 +468,11 @@ class ConnectionPool:
         if slot is not None:
             self._drain_slot(slot, db_path)
 
+    def open_paths(self) -> list:
+        """The database files the pool holds connections for now, most recently used last."""
+        with self._lock:
+            return list(self._slots)
+
     def stats(self) -> dict:
         """Snapshot of pool counters and current occupancy. Cheap; safe to
         call from /health."""
@@ -284,6 +485,8 @@ class ConnectionPool:
             "hits": self.hits,
             "misses": self.misses,
             "evictions": self.evictions,
+            "results_closed": self.results_closed,
+            "transactions_rolled_back": self.transactions_rolled_back,
             "occupancy": occupancy,
         }
 

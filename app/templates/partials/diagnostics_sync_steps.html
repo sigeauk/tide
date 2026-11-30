@@ -1,0 +1,43 @@
+{#
+  A sync's steps (Diagnostics → Sync activity, from its Took): each step in the order it ended, what it
+  covered and how long it took, the longest marked. Read-only; Close only.
+  Context: run (app.services.sync_runs.get), client (its client's name), steps (sync_runs.steps_of).
+#}
+{% from "macros/icons.html" import icon %}
+{% from "macros/modal.html" import close_button %}
+{% from "macros/sync_ui.html" import sync_when, sync_took, sync_what %}
+{% set longest = steps | map(attribute='ms') | max if steps else 0 %}
+<div name="Sync Steps Window" class="modal-overlay" data-rm-overlay>
+    <div class="modal-content modal-lg" role="dialog" aria-modal="true" aria-labelledby="sync-steps-title">
+        <div class="modal-header">
+            <h3 class="modal-title" id="sync-steps-title">{{ icon('clock', '16') }} Steps of this sync</h3>
+            {{ close_button('name="Close" data-rm-close') }}
+        </div>
+        <p class="rule-help">
+            {{ sync_what(run) }} of {{ client }}, started {{ sync_when(run) }}, took {{ sync_took(run) }}.
+            Each step is listed in the order it ended, with what it covered. A step that asks Kibana or
+            Elasticsearch is mostly waiting for their answer, and several are asked at once, so their times
+            can add up to more than the sync took; <strong>Rule fields and scores</strong> is TIDE's own work.
+        </p>
+        {% if steps %}
+        <div class="diag-table-wrap"><table class="diag-table">
+            <thead><tr><th>Step</th><th>What it covered</th><th>Took</th><th>Share</th></tr></thead>
+            <tbody>
+            {% for s in steps %}
+            <tr>
+                <td>{% if s.ms == longest and longest %}<strong>{{ s.step }}</strong>{% else %}{{ s.step }}{% endif %}</td>
+                <td class="text-secondary">{{ s.note or '' }}</td>
+                <td class="diag-nowrap">{{ '%.1f' | format(s.ms / 1000) }} s</td>
+                <td class="diag-nowrap">{{ s.share }} %</td>
+            </tr>
+            {% endfor %}
+            </tbody>
+        </table></div>
+        {% else %}
+        <p class="rm-empty">This sync's steps weren't kept: it ran before TIDE timed them, or it isn't a rule sync.</p>
+        {% endif %}
+        <div class="modal-actions">
+            <button name="Close" type="button" class="btn btn-secondary" data-rm-close>Close</button>
+        </div>
+    </div>
+</div>

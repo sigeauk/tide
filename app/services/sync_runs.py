@@ -17,14 +17,21 @@ shows, so a run on screen can be found in the log and the other way round.
 A rule sync's steps after the rules are saved (history, clean-ups, rule origins, Rule Monitoring)
 don't fail the sync, but each failure is noted (:func:`step_failed`) and kept on the run as
 ``detail.steps_failed``: Diagnostics → Sync activity shows it, and Rule Monitoring raises it (#85).
+
+Each step of a rule sync is also timed (:func:`step`, :func:`timed`): every call to Kibana or
+Elasticsearch and each of TIDE's own steps, with what it covered. They are kept on the run as
+``detail.steps`` (in the order they ended) and shown from its time in Diagnostics → Sync activity, so
+where a sync spends its time can be read without the log. Each is also one ``[perf] Step`` log line.
 """
 from __future__ import annotations
 
 import json
 import logging
 import threading
+import time
 import uuid
-from typing import Any, Dict, List, Optional
+from contextlib import contextmanager
+from typing import Any, Dict, Iterator, List, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -47,25 +54,74 @@ _COLUMNS = ("id", "sync_kind", "status", "started_at", "finished_at", "duration_
             "client_id", "trigger", "actor", "label", "scope_json", "retry_of", "detail_json", "error_code")
 
 _steps_failed: Dict[str, List[Dict[str, str]]] = {}     # run id -> its failed steps, until it finishes
+_steps: Dict[str, List[Dict[str, Any]]] = {}            # run id -> its timed steps, until it finishes
 _steps_lock = threading.Lock()
+MAX_STEPS = 200          # steps kept on one run; a sync of many destinations stays well under it
+
+
+def _current_run() -> Optional[str]:
+    from app.services.log_context import get_context
+    run_id = (get_context() or {}).get("run_id")
+    return None if not run_id or run_id == "-" else run_id
 
 
 def step_failed(step: str, error: Any) -> None:
     """Note that ``step`` (named as the user reads it) failed during the sync running in this
     context. The sync carries on; :func:`finish` keeps the note on the run. Outside a run, nothing
     is kept (the caller has logged it)."""
-    from app.services.log_context import get_context
-    run_id = (get_context() or {}).get("run_id")
-    if not run_id or run_id == "-":
+    run_id = _current_run()
+    if not run_id:
         return
     text = str(error).strip().splitlines()[0][:300] if str(error).strip() else type(error).__name__
     with _steps_lock:
         _steps_failed.setdefault(run_id, []).append({"step": step, "error": text})
 
 
+def timed(step: str, ms: float, note: str = "") -> None:
+    """Note that ``step`` (named as the user reads it, such as "Field catalogue") of the sync running in
+    this context took ``ms``, and what it covered (``note``: "40 fetched, 3 cached of 43 index patterns").
+    :func:`finish` keeps it on the run. Always logged; outside a run, only logged."""
+    ms = int(round(ms))
+    logger.info("[perf] Step %s: %d ms%s", step, ms, f" ({note})" if note else "")
+    run_id = _current_run()
+    if not run_id:
+        return
+    with _steps_lock:
+        kept = _steps.setdefault(run_id, [])
+        if len(kept) < MAX_STEPS:
+            kept.append({"step": step, "ms": ms, "note": str(note or "")[:200]})
+
+
+@contextmanager
+def step(name: str, note: str = "") -> Iterator[Dict[str, str]]:
+    """Time the block as one step of the sync running in this context (:func:`timed`), even when it
+    raises. What it covered can be set inside it: ``with step("Reading rules") as s: ...; s["note"] = "456 rules"``."""
+    about = {"note": note}
+    started = time.perf_counter()
+    try:
+        yield about
+    finally:
+        timed(name, (time.perf_counter() - started) * 1000, about.get("note") or "")
+
+
 def _pop_steps_failed(run_id: str) -> List[Dict[str, str]]:
     with _steps_lock:
         return _steps_failed.pop(run_id, [])
+
+
+def _pop_steps(run_id: str) -> List[Dict[str, Any]]:
+    with _steps_lock:
+        return _steps.pop(run_id, [])
+
+
+def steps_of(run: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """A run's timed steps, each with its ``share`` of the run's time (a whole percentage); [] when it
+    has none (a run of a TIDE before they were kept, a CTI sync)."""
+    if not run:
+        return []
+    kept = [s for s in (run.get("detail") or {}).get("steps") or [] if isinstance(s, dict)]
+    total = run.get("duration_ms") or sum(int(s.get("ms") or 0) for s in kept) or 1
+    return [{**s, "share": round(100 * int(s.get("ms") or 0) / total)} for s in kept]
 
 
 def _db():
@@ -95,6 +151,28 @@ def start(kind: str, *, run_id: Optional[str] = None, client_id: Optional[str] =
     return run_id
 
 
+DETAIL_MAX = 32000       # characters of a run's detail kept
+
+
+def _detail_json(detail: Optional[Dict[str, Any]]) -> str:
+    """A run's detail as JSON, within DETAIL_MAX and always whole: the steps' notes go first, then the
+    shortest steps, then any other list's tail, rather than cutting the text and losing all of it."""
+    detail = dict(detail or {})
+    text = json.dumps(detail, default=str)
+    if len(text) > DETAIL_MAX and detail.get("steps"):
+        detail["steps"] = [{**s, "note": ""} for s in detail["steps"]]
+        text = json.dumps(detail, default=str)
+    while len(text) > DETAIL_MAX and detail.get("steps"):
+        shortest = min(range(len(detail["steps"])), key=lambda i: detail["steps"][i].get("ms") or 0)
+        detail["steps"] = detail["steps"][:shortest] + detail["steps"][shortest + 1:]
+        text = json.dumps(detail, default=str)
+    for key in [k for k, v in detail.items() if isinstance(v, list)]:
+        while len(text) > DETAIL_MAX and detail[key]:
+            detail[key] = detail[key][:-1]
+            text = json.dumps(detail, default=str)
+    return text if len(text) <= DETAIL_MAX else json.dumps({"truncated": True})
+
+
 def _log_end(run_id: str, status: str, total: int = 0, error: Optional[str] = None, code: Any = None) -> None:
     logger.log(logging.INFO if status == "success" else logging.WARNING,
                "Sync run %s ended: %s%s", run_id, status, f" ({error})" if error else "",
@@ -115,6 +193,9 @@ def finish(run_id: str, status: str, *, total: int = 0, error: Optional[str] = N
     failed = _pop_steps_failed(run_id)
     if failed:
         detail = {**(detail or {}), "steps_failed": failed}
+    steps = _pop_steps(run_id)
+    if steps:
+        detail = {**(detail or {}), "steps": steps}
     try:
         with _db().get_shared_connection() as conn:
             conn.execute(
@@ -122,7 +203,7 @@ def finish(run_id: str, status: str, *, total: int = 0, error: Optional[str] = N
                 "duration_ms = CAST(date_diff('millisecond', started_at, now()) AS INTEGER), total_count = ?, "
                 "error = ?, detail_json = ?, error_code = ? WHERE id = ?",
                 [status, int(total or 0), (str(error)[:2000] if error else None),
-                 json.dumps(detail or {}, default=str)[:8000], str(error_code) if error_code else None, run_id],
+                 _detail_json(detail), str(error_code) if error_code else None, run_id],
             )
             conn.execute(
                 f"DELETE FROM sync_history WHERE status <> 'running' "
