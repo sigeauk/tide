@@ -1357,19 +1357,36 @@ def flatten_properties(props, prefix=""):
     return fields
 
 
+def _root(url) -> str:
+    """A SIEM address as the paths are added to it: without the "/" it may have been saved with, which
+    would double the slash, and Kibana and Elasticsearch serve nothing at a path that starts "//"."""
+    return str(url or "").strip().rstrip("/")
+
+
+def _no_such_index(res) -> bool:
+    """Whether a 404 is Elasticsearch saying the index isn't there, rather than an address that serves
+    nothing (Kibana's bare "Not Found"), which is an error, never an index pattern that matches nothing."""
+    try:
+        err = (res.json() or {}).get("error")
+    except ValueError:
+        return False
+    return isinstance(err, dict) and err.get("type") == "index_not_found_exception"
+
+
 def _es_get(session, base_url, es_direct_url, path, timeout=60):
     """GET an Elasticsearch path directly, or through the Kibana console proxy."""
     if es_direct_url:
-        return session.get(f"{es_direct_url}{path}", verify=siem_verify(es_direct_url), timeout=timeout)
-    return session.post(f"{base_url}/api/console/proxy", params={"path": path, "method": "GET"},
+        return session.get(f"{_root(es_direct_url)}{path}", verify=siem_verify(es_direct_url), timeout=timeout)
+    return session.post(f"{_root(base_url)}/api/console/proxy", params={"path": path, "method": "GET"},
                         timeout=timeout)
 
 
 def _es_post(session, base_url, es_direct_url, path, body, timeout=60):
     """POST ``body`` to an Elasticsearch path directly, or through the Kibana console proxy."""
     if es_direct_url:
-        return session.post(f"{es_direct_url}{path}", json=body, verify=siem_verify(es_direct_url), timeout=timeout)
-    return session.post(f"{base_url}/api/console/proxy", params={"path": path, "method": "POST"},
+        return session.post(f"{_root(es_direct_url)}{path}", json=body, verify=siem_verify(es_direct_url),
+                            timeout=timeout)
+    return session.post(f"{_root(base_url)}/api/console/proxy", params={"path": path, "method": "POST"},
                         json=body, timeout=timeout)
 
 
@@ -1390,7 +1407,7 @@ def fetch_field_caps(session, base_url, pattern, es_direct_url=None):
         res = _es_get(session, base_url, es_direct_url, path + query + extra)
         if res.status_code != 400:
             break
-    if res.status_code == 404:
+    if res.status_code == 404 and _no_such_index(res):
         return "no_indices", {}
     if res.status_code != 200:
         return "error", f"HTTP {res.status_code}"
@@ -1437,10 +1454,11 @@ def _msearch(session, base_url, es_direct_url, searches, answer):
         headers = {"Content-Type": "application/x-ndjson"}
         try:
             if es_direct_url:
-                res = session.post(f"{es_direct_url}/_msearch", data=data, headers=headers,
+                res = session.post(f"{_root(es_direct_url)}/_msearch", data=data, headers=headers,
                                    verify=siem_verify(es_direct_url), timeout=120)
             else:
-                res = session.post(f"{base_url}/api/console/proxy", params={"path": "/_msearch", "method": "POST"},
+                res = session.post(f"{_root(base_url)}/api/console/proxy",
+                                   params={"path": "/_msearch", "method": "POST"},
                                    data=data, headers=headers, timeout=120)
         except Exception as exc:   # noqa: BLE001 - reported per search; the sync goes on
             out += [("error", f"{type(exc).__name__}: {exc}")] * len(part)
@@ -1510,7 +1528,7 @@ def _resolve_targets(session, base_url, es_direct_url, patterns) -> Dict[str, Op
         try:
             res = _es_get(session, base_url, es_direct_url,
                           f"/_resolve/index/{quote(pattern, safe='*-.')}?ignore_unavailable=true&allow_no_indices=true")
-            if res.status_code == 404:
+            if res.status_code == 404 and _no_such_index(res):
                 return pattern, []
             if res.status_code != 200:
                 return pattern, None
@@ -2791,11 +2809,11 @@ def _fetch_preview_alerts(session, base_url, space, preview_id, es_direct_url=No
     for attempt in range(3):
         try:
             if es_direct_url:
-                url = f"{es_direct_url}/{index}/_search"
+                url = f"{_root(es_direct_url)}/{index}/_search"
                 resp = session.post(url, json=search_body, params=search_params, verify=siem_verify(es_direct_url), timeout=15)
             else:
                 path = f"/{index}/_search?track_total_hits=true"
-                proxy_url = f"{base_url}/api/console/proxy"
+                proxy_url = f"{_root(base_url)}/api/console/proxy"
                 resp = session.post(proxy_url, json=search_body, params={"path": path, "method": "POST"}, timeout=15)
 
             if resp.status_code == 200:
@@ -2807,19 +2825,22 @@ def _fetch_preview_alerts(session, base_url, space, preview_id, es_direct_url=No
                     return hit_count, hits, None
                 # No hits yet — wait briefly for Kibana to finish writing
                 _time.sleep(1)
-            elif resp.status_code == 404:
+            elif resp.status_code == 404 and _no_such_index(resp):
                 # Index doesn't exist yet — Kibana hasn't created it; wait and retry
                 if attempt < 2:
                     _time.sleep(1)
                     continue
                 return 0, [], None
             else:
-                msg = f"Alert search failed ({resp.status_code}): {resp.text[:300]}"
-                log_error(f"Preview alerts search failed ({resp.status_code}): {resp.text[:300]}")
-                return 0, [], msg
+                failure = errors.Failure(errors.answer_code("S", resp.status_code),
+                                         f"Could not read the preview's alerts: Elasticsearch answered HTTP "
+                                         f"{resp.status_code}: {resp.text[:300]}")
+                _logger.error("%s", failure, extra={"code": str(failure.code)})
+                return 0, [], str(failure)
         except Exception as e:
-            log_error(f"Could not fetch the preview alerts: {e}")
-            return 0, [], f"Could not fetch the preview alerts: {e}"
+            failure = errors.connection_failure("S", "Elasticsearch", e, 15)
+            _logger.error("Could not read the preview's alerts: %s", failure, extra={"code": str(failure.code)})
+            return 0, [], f"Could not read the preview's alerts: {failure}"
     return 0, [], None
 
 
@@ -2843,7 +2864,7 @@ def preview_detection_rule(rule_data, space="default", lookback="24h",
             "No SIEM connection resolved for this rule's space. Ensure the active "
             "client has a SIEM assigned in Settings covering this space."
         )
-    session, base_url = _make_session(api_key, kibana_url), kibana_url
+    session, base_url = _make_session(api_key, kibana_url), _root(kibana_url)
 
     if space.lower() == "default":
         endpoint = f"{base_url}/api/detection_engine/rules/preview"
@@ -2936,7 +2957,9 @@ def preview_detection_rule(rule_data, space="default", lookback="24h",
 
         if response.status_code != 200:
             error_text = response.text[:500]
-            log_error(f"Preview API error ({response.status_code}): {error_text}")
+            # The SIEM's answer, so the SIEM's code (S401, S403, S404, else S502), not TIDE's own T500.
+            code = errors.answer_code("S", response.status_code)
+            _logger.error("Preview API error (%s): %s", response.status_code, error_text, extra={"code": str(code)})
             if response.status_code in (401, 403):
                 # Diagnostic dump (4.0.13): log endpoint, request-id, response
                 # headers and the auth header prefix actually sent so we can
@@ -2951,12 +2974,11 @@ def preview_detection_rule(rule_data, space="default", lookback="24h",
                         "kbn-name", "kbn-license-sig", "x-kibana-request-id",
                     )
                 }
-                log_error(
-                    f"Preview API {response.status_code} diagnostics: "
-                    f"endpoint={endpoint} space={space} "
-                    f"auth_header_prefix={_auth_prefix} resp_headers={_resp_headers}"
+                _logger.error(
+                    "Preview API %s diagnostics: endpoint=%s space=%s auth_header_prefix=%s resp_headers=%s",
+                    response.status_code, endpoint, space, _auth_prefix, _resp_headers, extra={"code": str(code)},
                 )
-                return 0, [], (
+                return 0, [], str(errors.Failure(code, (
                     f"Kibana rejected the API key for the Detection Engine preview "
                     f"endpoint (HTTP {response.status_code}). Note: Management \u2192 "
                     f"Test Connection only proves /api/status — the preview endpoint "
@@ -2967,8 +2989,11 @@ def preview_detection_rule(rule_data, space="default", lookback="24h",
                     f"SIEM mapping no longer covers this space. Check tide-app logs "
                     f"for the matching 'test_rule resolved SIEM ...' line to see what "
                     f"was sent. Raw response: {error_text}"
-                )
-            return 0, [], f"Preview API returned {response.status_code}: {error_text}"
+                )))
+            # The address asked goes in, so an answer from the wrong place (Kibana's "Not Found" for a path it
+            # doesn't serve) shows where it went.
+            return 0, [], str(errors.Failure(code, f"Could not run the preview: Kibana answered HTTP "
+                                                   f"{response.status_code} at {endpoint}: {error_text}"))
 
         data = response.json()
         
@@ -3031,8 +3056,11 @@ def preview_detection_rule(rule_data, space="default", lookback="24h",
         
         return hit_count, sample_results, warning_msg
         
-    except requests.exceptions.Timeout:
-        return 0, [], "Preview API request timed out"
+    except requests.exceptions.RequestException as e:
+        # Not reached, too slow, or an answer that couldn't be read: the SIEM's code (S503, S504, S502).
+        failure = errors.connection_failure("S", "Kibana", e, 30)
+        _logger.error("Could not run the preview: %s", failure, extra={"code": str(failure.code)})
+        return 0, [], f"Could not run the preview: {failure}"
     except Exception as e:
         log_error(f"Preview rule failed: {e}")
         return 0, [], str(e)

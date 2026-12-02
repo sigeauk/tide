@@ -1452,7 +1452,7 @@ def send_rule_to_siem(
         "Content-Type": "application/json",
         "Authorization": f"ApiKey {api_key}",
     }
-    url = f"{kibana_url}/s/{space}/api/detection_engine/rules"
+    url = f"{kibana_url.rstrip('/')}/s/{space}/api/detection_engine/rules"   # a "//" path is a 404 in Kibana
 
     try:
         import urllib3

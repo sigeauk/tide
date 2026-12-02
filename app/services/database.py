@@ -122,6 +122,12 @@ def rule_state(rule, offline_scopes) -> str:
     return "live"
 
 
+def _siem_address(url):
+    """A SIEM's Kibana or Elasticsearch address as it is kept: without a trailing "/", which TIDE's calls
+    would double ("//s/…"), and Kibana answers a path starting "//" with "Not Found". None stays None."""
+    return url.strip().rstrip("/") if isinstance(url, str) else url
+
+
 def destination_key(siem_id, space) -> str:
     """A destination as the SIEM filter names it: "siem_id|space", the space lowercased."""
     return f"{siem_id}|{str(space).lower()}"
@@ -12527,6 +12533,7 @@ class DatabaseService:
         """Create a SIEM in the centralized inventory. Returns the full dict."""
         import json as _json
         extra_json = _json.dumps(extra_config) if extra_config else None
+        elasticsearch_url, kibana_url = _siem_address(elasticsearch_url), _siem_address(kibana_url)
         with self.get_shared_connection() as conn:
             conn.execute(
                 "INSERT INTO siem_inventory "
@@ -12554,6 +12561,9 @@ class DatabaseService:
         updates = {k: v for k, v in fields.items() if k in allowed and v is not None}
         if not updates:
             return False
+        for key in ("elasticsearch_url", "kibana_url"):
+            if key in updates:
+                updates[key] = _siem_address(updates[key])
         if "kibana_url" in updates:
             # Keep legacy base_url aligned for old diagnostics / exports.
             updates["base_url"] = updates["kibana_url"]

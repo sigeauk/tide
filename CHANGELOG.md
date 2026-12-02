@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [7.1.6] - 2026-12-02
+
+### Fixed
+- **A SIEM address saved with a "/" at the end works everywhere.** **Test** on a rule, field mappings, newest events, hunts and deploying a Sigma rule failed for a SIEM whose **Kibana URL** or **Elasticsearch URL** ended in "/", while syncing and editing rules worked. TIDE now drops the "/" when you save a SIEM, and ignores one already saved.
+- **A wrong address is an error, not an empty index.** When Elasticsearch, or Kibana passing a request on, says there is nothing at an address, field mappings and newest events show an error instead of "No index matches the index pattern".
+- **Test failures carry the SIEM's error code.** When Kibana or Elasticsearch refuses or doesn't answer a rule's **Test**, the message and TIDE's log give the SIEM's code (such as S404 or S503) and the address asked, instead of T500.
+
 ## [7.1.5] - 2026-11-30
 
 ### Added
