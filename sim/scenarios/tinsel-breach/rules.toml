@@ -1,0 +1,59 @@
+# The detection rules a simulation of this scenario runs in its own Kibana space, created when it
+# starts and deleted with the space when it ends. Each rule's index patterns are narrowed to the
+# simulation's own data streams (logs-*-<its namespace>), so none of them searches anything else.
+#
+# source = "elastic": one of Elastic's prebuilt rules, by its rule_id.
+# source = "sigma":   a Sigma rule, by its id, converted with a pipeline from sim/sigma/ (ecs.yml).
+# source = "custom":  the rule in full, here.
+# rule_id is kept, so a rule's results can be compared from one simulation to the next. covers names
+# the step of the attack it is there to catch.
+
+[[rule]]
+source = "custom"
+rule_id = "8ba73042-ba5a-42c8-85c4-d4d6b6df6fc6"
+name = "Suspicious Temp Binary Execution from Browser"
+covers = "Wish-list viewer run from the browser"
+description = "A web browser started a program from a user's Temp folder: a download run straight from the browser, the way a lure's payload is."
+type = "eql"
+language = "eql"
+query = 'process where host.os.type == "windows" and event.type == "start" and process.parent.name : ("msedge.exe", "chrome.exe", "firefox.exe", "iexplore.exe", "brave.exe", "opera.exe") and process.executable : "?:\\Users\\*\\AppData\\Local\\Temp\\*"'
+index = ["logs-windows.sysmon_operational-*"]
+severity = "high"
+risk_score = 73
+techniques = ["T1204.002"]
+tactic = "Execution"
+tags = ["Domain: Endpoint", "OS: Windows"]
+
+[[rule]]
+source = "custom"
+rule_id = "bc707c48-04ec-483b-83bf-12c5977b024b"
+name = "Anomalous Workstation-to-DB Service Account Logon"
+covers = "Service account used to reach the database server"
+description = "A service account logged on to the Naughty-or-Nice database server over the network from the workstation network. Service accounts reach it only from the application servers; one used from a workstation is someone using its password."
+type = "query"
+language = "kuery"
+query = 'event.code : "4624" and winlog.logon.type : "Network" and host.name : "nice-db-01" and user.name : svc_* and source.ip : "10.24.12.0/24"'
+index = ["logs-system.security-*"]
+severity = "high"
+risk_score = 73
+techniques = ["T1078.002"]
+tactic = "Defense Evasion"
+tags = ["Domain: Endpoint", "OS: Windows", "Use Case: Identity and Access Audit"]
+
+[[rule]]
+source = "custom"
+rule_id = "771196b4-4dc0-4a2b-a198-09f4460bb00c"
+name = "Bulk Nice-List Status Modification"
+covers = "Naughty-or-Nice list statuses changed"
+description = "Ten or more statements changing a child's status in nice_list_2026, by one account from one address within minutes. Reviewers change a status one child at a time, through the review app."
+type = "threshold"
+language = "kuery"
+query = 'event.action : "UPDATE" and db.sql.table : "nice_list_2026" and db.statement : *status*'
+index = ["logs-sim.db_audit-*"]
+threshold_field = ["user.name", "source.ip"]
+threshold_value = 10
+severity = "critical"
+risk_score = 99
+techniques = ["T1565.001"]
+tactic = "Impact"
+tags = ["Domain: Database"]

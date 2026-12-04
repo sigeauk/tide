@@ -40,6 +40,14 @@ def _cf(alias: str = "", client_id: str = None) -> tuple[str, list]:
     col = f"{alias}client_id" if alias else "client_id"
     return (f" AND {col} = ?", [client_id])
 
+
+def in_client(stored_client_id, client_id: str = None) -> bool:
+    """Whether a row belongs to ``client_id``, going by its client_id column. In a client's own
+    database every row does: the database is the scope (as in ``_cf``), so the column is not asked.
+    The templates a client starts with were stored without one."""
+    from app.services.tenant_manager import get_tenant_db_path
+    return get_tenant_db_path() is not None or not client_id or stored_client_id == client_id
+
 def _row_to_system(r):
     return System(id=r[0], name=r[1], description=r[2], created_at=r[3], updated_at=r[4],
                   classification=r[5] if len(r) > 5 else None, platforms=(r[6] if len(r) > 6 else None) or [])
@@ -418,26 +426,6 @@ def _cascade_system_client(conn, system_id: str, new_client_id: str):
             conn.execute(
                 f"UPDATE {table} SET client_id = ? WHERE host_id IN ({ph})",
                 [new_client_id] + host_ids)
-
-
-def assign_system_to_client(system_id: str, client_id: str) -> bool:
-    with _get_conn() as conn:
-        r = conn.execute("SELECT id, client_id FROM systems WHERE id = ?", [system_id]).fetchone()
-        if not r:
-            return False
-        conn.execute("UPDATE systems SET client_id = ? WHERE id = ?", [client_id, system_id])
-        _cascade_system_client(conn, system_id, client_id)
-    return True
-
-def unassign_system_from_client(system_id: str, client_id: str, default_client_id: str = None) -> bool:
-    with _get_conn() as conn:
-        r = conn.execute("SELECT id FROM systems WHERE id = ? AND client_id = ?", [system_id, client_id]).fetchone()
-        if not r:
-            return False
-        target_client = default_client_id or client_id
-        conn.execute("UPDATE systems SET client_id = ? WHERE id = ?", [target_client, system_id])
-        _cascade_system_client(conn, system_id, target_client)
-    return True
 
 
 def move_system_check(system_id: str, source_client_id: str, target_client_id: str) -> Optional[Dict]:
@@ -1622,7 +1610,7 @@ def remove_detection_for_system(detection_id: str, system_id: str, client_id: st
         # Verify system ownership when client_id is provided
         if client_id:
             owner = conn.execute("SELECT client_id FROM systems WHERE id = ?", [system_id]).fetchone()
-            if not owner or owner[0] != client_id:
+            if not owner or not in_client(owner[0], client_id):
                 return 0
         count = 0
         host_ids = [r[0] for r in conn.execute(
@@ -2359,28 +2347,6 @@ def count_playbooks(client_id: str = None) -> int:
         ).fetchone()
     return int(row[0]) if row else 0
 
-def assign_baseline_to_client(baseline_id: str, client_id: str) -> bool:
-    with _get_conn() as conn:
-        r = conn.execute("SELECT id, client_id FROM playbooks WHERE id = ?", [baseline_id]).fetchone()
-        if not r:
-            return False
-        conn.execute("UPDATE playbooks SET client_id = ? WHERE id = ?", [client_id, baseline_id])
-        # Cascade to system_baselines linking this playbook
-        conn.execute("UPDATE system_baselines SET client_id = ? WHERE playbook_id = ?",
-                     [client_id, baseline_id])
-    return True
-
-def unassign_baseline_from_client(baseline_id: str, client_id: str, default_client_id: str = None) -> bool:
-    with _get_conn() as conn:
-        r = conn.execute("SELECT id FROM playbooks WHERE id = ? AND client_id = ?", [baseline_id, client_id]).fetchone()
-        if not r:
-            return False
-        target_client = default_client_id or client_id
-        conn.execute("UPDATE playbooks SET client_id = ? WHERE id = ?", [target_client, baseline_id])
-        conn.execute("UPDATE system_baselines SET client_id = ? WHERE playbook_id = ?",
-                     [target_client, baseline_id])
-    return True
-
 
 def get_baselines_overview(client_id: str = None) -> List[Dict]:
     """Every template, for the Baselines page and the dashboard: its techniques and tactics.
@@ -2795,7 +2761,7 @@ def delete_playbook(playbook_id: str, client_id: str = None, actor: str = None) 
     with _get_conn() as conn:
         if client_id:
             owner = conn.execute("SELECT client_id FROM playbooks WHERE id = ?", [playbook_id]).fetchone()
-            if not owner or owner[0] != client_id:
+            if not owner or not in_client(owner[0], client_id):
                 return False
         return _delete_playbook_rows(conn, playbook_id, actor=actor, client_id=client_id) > 0
 
@@ -2922,9 +2888,9 @@ def apply_baseline(system_id: str, playbook_id: str, client_id: str = None, acto
         if client_id:
             sys_client = conn.execute("SELECT client_id FROM systems WHERE id = ?", [system_id]).fetchone()
             pb_client = conn.execute("SELECT client_id FROM playbooks WHERE id = ?", [playbook_id]).fetchone()
-            if not sys_client or sys_client[0] != client_id:
+            if not sys_client or not in_client(sys_client[0], client_id):
                 raise ValueError(f"System {system_id} does not belong to active client")
-            if not pb_client or pb_client[0] != client_id:
+            if not pb_client or not in_client(pb_client[0], client_id):
                 raise ValueError(f"Baseline {playbook_id} does not belong to active client")
         template = conn.execute("SELECT name, system_id FROM playbooks WHERE id = ?", [playbook_id]).fetchone()
         if not template or template[1]:
@@ -2942,7 +2908,7 @@ def create_system_baseline(system_id: str, name: str, description: str = "",
     with _get_conn() as conn:
         if client_id:
             owner = conn.execute("SELECT client_id FROM systems WHERE id = ?", [system_id]).fetchone()
-            if not owner or owner[0] != client_id:
+            if not owner or not in_client(owner[0], client_id):
                 raise ValueError(f"System {system_id} does not belong to active client")
         name = _unique_baseline_name(conn, system_id, name)
         pb_id = str(uuid.uuid4())
@@ -2959,7 +2925,7 @@ def remove_baseline(system_id: str, playbook_id: str, client_id: str = None, act
     with _get_conn() as conn:
         if client_id:
             sys_client = conn.execute("SELECT client_id FROM systems WHERE id = ?", [system_id]).fetchone()
-            if not sys_client or sys_client[0] != client_id:
+            if not sys_client or not in_client(sys_client[0], client_id):
                 raise ValueError(f"System {system_id} does not belong to active client")
         owner = conn.execute("SELECT system_id FROM playbooks WHERE id = ?", [playbook_id]).fetchone()
         if not owner or owner[0] != system_id:
@@ -4048,7 +4014,12 @@ def step_totals(steps: List[Dict]) -> Dict[str, int]:
     Effective ``effective / (total - na)``: covered, less those covered only by rules a Rule
     Monitoring finding stops working (``not_effective``, partly covered ones included) (#79).
     ``gap`` counts every technique with a known gap, ``partial`` those of them partly covered;
-    ``none_critical`` those with no coverage whose priority is Critical (No coverage shows red)."""
+    ``none_critical`` those with no coverage whose priority is Critical (No coverage shows red).
+    ``none_unmapped`` and ``none_uncounted`` split No coverage in two (its card's second line): no
+    rule chosen, or rules chosen that give no coverage (disabled, gone from the SIEM, or only where
+    the system isn't measured). ``unmapped`` and ``uncounted`` are figures of their own, over every
+    technique: a known gap with no rule is unmapped, and a covered technique can hold a rule that
+    isn't counted."""
     return {
         "total": len(steps),
         "covered": sum(1 for s in steps if s["status"] == "green"),
@@ -4059,6 +4030,8 @@ def step_totals(steps: List[Dict]) -> Dict[str, int]:
         "na": sum(1 for s in steps if s["status"] == "grey"),
         "none": sum(1 for s in steps if s["status"] == "red"),
         "none_critical": sum(1 for s in steps if s["status"] == "red" and s.get("priority") == "critical"),
+        "none_unmapped": sum(1 for s in steps if s["status"] == "red" and not s.get("mapped_count")),
+        "none_uncounted": sum(1 for s in steps if s["status"] == "red" and s.get("mapped_count")),
         "unmapped": sum(1 for s in steps if not s.get("mapped_count")),
         "uncounted": sum(1 for s in steps if s.get("uncounted_count")),
     }
@@ -4121,7 +4094,7 @@ def get_template_step_detail(step_id: str, client_id: str = None) -> Optional[Di
     """One template technique, for its window: no coverage and no history, as a template has
     neither until it is applied to a system."""
     owner = get_step_owner(step_id)
-    if not owner or owner["system_id"] or (client_id and owner["client_id"] != client_id):
+    if not owner or owner["system_id"] or not in_client(owner["client_id"], client_id):
         return None
     step = get_playbook_step(step_id)
     ids = [t.technique_id for t in step.techniques] or ([step.technique_id] if step.technique_id else [])
@@ -4431,14 +4404,14 @@ def _get_applied_rule_names_for_hosts(host_ids: set) -> set:
         return set()
 
 
-def seed_default_playbooks():
-    """Seed the two default playbooks if they don't already exist."""
+def seed_default_playbooks(client_id: str = None):
+    """Seed the two default templates if they don't already exist, as ``client_id``'s."""
     existing = list_playbooks()
     existing_names = {p.name for p in existing}
 
     if "Insider Threat (Data Exfiltration)" not in existing_names:
         pb = create_playbook("Insider Threat (Data Exfiltration)",
-                             "Detect and respond to insider threat data exfiltration scenarios.")
+                             "Detect and respond to insider threat data exfiltration scenarios.", client_id=client_id)
         add_playbook_step(pb.id, 1, "Unauthorized Hardware Attachment", "T1200", "USB_Storage_Detected",
                           "Detect unauthorized USB or hardware device connections.", tactic="Initial Access")
         add_playbook_step(pb.id, 2, "Privilege Escalation via Auth Account", "T1078", "Admin_Logon_Anomaly",
@@ -4451,7 +4424,7 @@ def seed_default_playbooks():
 
     if "Ransomware Precursor (Lateral Movement)" not in existing_names:
         pb = create_playbook("Ransomware Precursor (Lateral Movement)",
-                             "Detect early indicators of ransomware lateral movement chains.")
+                             "Detect early indicators of ransomware lateral movement chains.", client_id=client_id)
         add_playbook_step(pb.id, 1, "Internal Net Service Scanning", "T1046", "Internal_Port_Scan_Detected",
                           "Detect internal network service scanning activity.", tactic="Discovery")
         add_playbook_step(pb.id, 2, "Lateral Movement via SMB/RPC", "T1021.002", "PsExec_Lateral_Movement",
@@ -5051,6 +5024,15 @@ def _clone_baseline_inner(src, tgt, baseline_id: str, target_client_id: str) -> 
     ).fetchone()
     if not pb:
         raise ValueError("Baseline not found in source tenant.")
-    clone_name = f"{pb[0]} (clone)"
+    # The clone keeps its name; "(clone)" is added only while the target has a template of that
+    # name. One shared database (src is tgt) holds every client's, so only the target's count.
+    own = " AND client_id = ?" if tgt is src else ""
+    taken = {r[0] for r in tgt.execute(
+        "SELECT name FROM playbooks WHERE system_id IS NULL" + own,
+        [target_client_id] if own else [],
+    ).fetchall()}
+    clone_name = pb[0]
+    while clone_name in taken:
+        clone_name = f"{clone_name} (clone)"
     new_pb_id, steps = _copy_playbook(src, tgt, baseline_id, name=clone_name, client_id=target_client_id)
     return {"id": new_pb_id, "name": clone_name, "steps": steps}

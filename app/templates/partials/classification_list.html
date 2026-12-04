@@ -1,7 +1,9 @@
 {# Partial: classification_list.html
+   Systems › Manage classifications: each classification, with Delete in its ⋮.
    Context: classifications (List[Classification])
 #}
 {% from "macros/icons.html" import icon %}
+{% from "macros/menu.html" import more_button %}
 
 {% if classifications %}
 <div class="flex flex-col gap-sm">
@@ -11,17 +13,21 @@
             <span class="u-bg-dyn clf-swatch" style="--u-bg-color:{{ clf.color }}"></span>
             <span class="fs-base fw-600">{{ clf.name }}</span>
         </div>
-        <button name="Delete Classifications" class="btn btn-danger btn-sm"
-                hx-delete="/api/inventory/classifications/{{ clf.id }}"
-                hx-target="#clf-list"
-                hx-swap="innerHTML"
-                hx-confirm="Delete classification '{{ clf.name }}'? Systems using it will be unclassified."
-               >
-            {{ icon('trash-2', '11') }}
-        </button>
+        <div class="rh-more" data-more>
+            {{ more_button('Classification actions', attrs='name="Classification Actions"') }}
+            <div class="rh-more__menu" role="menu" hidden>
+                <button name="Delete Classifications" type="button" role="menuitem" class="rh-more__item rh-more__item--danger"
+                        hx-delete="/api/inventory/classifications/{{ clf.id }}"
+                        hx-target="#clf-list"
+                        hx-swap="innerHTML"
+                        data-confirm-title="Delete classification" data-confirm-label="Delete" hx-confirm="Delete classification '{{ clf.name }}'? Systems using it will be unclassified.">
+                    {{ icon('trash-2', '15') }}<span>Delete</span>
+                </button>
+            </div>
+        </div>
     </div>
     {% endfor %}
 </div>
 {% else %}
-<p class="fs-base text-muted text-center py-md px-0">No classifications defined.</p>
+<p class="rm-empty">No classifications yet.</p>
 {% endif %}

@@ -148,7 +148,7 @@ In **Settings → Management → Integrations**, open the **⋮** on the Keycloa
 3. Choose **Clients** to put people on them with that role when their account is made, or none for a starting role only. The same group and role again adds its clients to the mapping.
 4. Click **Add mapping**.
 
-A mapping is used when someone's account is made, at their first sign-in through Keycloak; nothing changes for people who already have one. For example, someone in `analyst-l1`, mapped with no clients, signs in as an Analyst on no client; an admin can then add them to a client as an Engineer. Each sign-in also notes the starting role their groups give, which is ticked when an admin picks them in **Manage users**, and shown on their **SSO** badge. Deleting a mapping changes nobody's clients or roles.
+A mapping is used when someone's account is made, at their first sign-in through Keycloak; nothing changes for people who already have one. For example, someone in `analyst-l1`, mapped with no clients, signs in as an Analyst on no client; an admin can then add them to a client as an Engineer. Each sign-in also notes the starting role their groups give, which is shown beside their name in a client's **Add users**, and on their **SSO** badge. Deleting a mapping changes nobody's clients or roles.
 
 ### Signing in through TIDE's own form
 

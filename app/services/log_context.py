@@ -167,7 +167,7 @@ _RESERVED_LOGRECORD_KEYS = {
 class JsonFormatter(logging.Formatter):
     """Emit one JSON object per log record.
 
-    Standard fields: ``ts``, ``level``, ``logger``, ``msg``, ``request_id``,
+    Standard fields: ``timestamp``, ``level``, ``logger``, ``msg``, ``request_id``,
     ``user_id``, ``client_id``, ``route``, ``method``. Any extra kwargs passed
     via ``logger.info("msg", extra={...})`` are merged at the top level
     (collision with reserved fields is avoided by skipping LogRecord standard
@@ -177,8 +177,8 @@ class JsonFormatter(logging.Formatter):
 
     def format(self, record: logging.LogRecord) -> str:  # noqa: D401
         payload: Dict[str, Any] = {
-            "ts": time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(record.created))
-                  + f".{int(record.msecs):03d}Z",
+            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(record.created))
+                         + f".{int(record.msecs):03d}Z",
             "level": record.levelname,
         }
         if getattr(record, "code", None):

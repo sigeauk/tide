@@ -56,7 +56,7 @@
     {% else %}
     {# The confirm is on the form: htmx asks on the element that sends the request, not on its button. #}
     <form name="Start Simulation" class="sim-start" hx-post="/api/simulations/start" hx-target="#sim-detail" hx-swap="innerHTML"
-          hx-confirm="Start the simulation? TIDE makes a space for it on the SIEM and does what you ticked for its scenario. More scenarios can be added once it runs. Everything it makes stays when you end it, until you clean it up.">
+          data-confirm-title="Start simulation" data-confirm-label="Start" hx-confirm="Start the simulation? TIDE makes a space for it on the SIEM and does what you ticked for its scenario. More scenarios can be added once it runs. Everything it makes stays when you end it, until you clean it up.">
         <div class="sim-start__row">
             <div class="filter-group">
                 <label class="form-label" for="sim-siem">SIEM</label>

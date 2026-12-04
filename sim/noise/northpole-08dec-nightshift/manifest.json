@@ -1,0 +1,84 @@
+{
+  "about": "Written by test/sim_tinsel_breach_events.py: what each log file holds. Edit the generator, not this.",
+  "built_from": "Events made for the scenario (CC0-1.0). The same network's night shift, its first 100 minutes.",
+  "span": [
+    "2026-12-08T00:00:00.000Z",
+    "2026-12-08T01:40:00.000Z"
+  ],
+  "events": {
+    "logs": 5543,
+    "noise": 0
+  },
+  "in_window": {
+    "logs": 5543,
+    "noise": 0
+  },
+  "files": [
+    {
+      "file": "logs/db_audit.ndjson.gz",
+      "source": "db_audit",
+      "format": "ecs",
+      "events": 297,
+      "in_window": 297,
+      "first": "2026-12-08T00:00:21.210Z",
+      "last": "2026-12-08T01:39:11.131Z",
+      "bytes": 10928,
+      "clock_offset_seconds": 0.0
+    },
+    {
+      "file": "logs/mail_gateway.ndjson.gz",
+      "source": "mail_gateway",
+      "format": "ecs",
+      "events": 68,
+      "in_window": 68,
+      "first": "2026-12-08T00:03:22.765Z",
+      "last": "2026-12-08T01:39:06.457Z",
+      "bytes": 5571,
+      "clock_offset_seconds": 0.0
+    },
+    {
+      "file": "logs/security.ndjson.gz",
+      "source": "security",
+      "format": "ecs",
+      "events": 349,
+      "in_window": 349,
+      "first": "2026-12-08T00:00:21.160Z",
+      "last": "2026-12-08T01:39:59.819Z",
+      "bytes": 36171,
+      "clock_offset_seconds": 0.0
+    },
+    {
+      "file": "logs/stream-dns.ndjson.gz",
+      "source": "stream-dns",
+      "format": "ecs",
+      "events": 794,
+      "in_window": 794,
+      "first": "2026-12-08T00:00:12.434Z",
+      "last": "2026-12-08T01:39:49.448Z",
+      "bytes": 21745,
+      "clock_offset_seconds": 0.0
+    },
+    {
+      "file": "logs/stream-http.ndjson.gz",
+      "source": "stream-http",
+      "format": "ecs",
+      "events": 1471,
+      "in_window": 1471,
+      "first": "2026-12-08T00:00:12.584Z",
+      "last": "2026-12-08T01:39:49.568Z",
+      "bytes": 74454,
+      "clock_offset_seconds": 0.0
+    },
+    {
+      "file": "logs/sysmon.ndjson.gz",
+      "source": "sysmon",
+      "format": "ecs",
+      "events": 2564,
+      "in_window": 2564,
+      "first": "2026-12-08T00:00:01.119Z",
+      "last": "2026-12-08T01:39:49.488Z",
+      "bytes": 792505,
+      "clock_offset_seconds": 0.0
+    }
+  ]
+}

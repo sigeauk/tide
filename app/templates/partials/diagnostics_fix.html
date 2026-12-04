@@ -16,7 +16,7 @@
     <button name="Undo Fix" type="button" class="btn btn-secondary btn-sm"
             hx-post="/api/diagnostics/fix/undo/{{ done.run_id }}?client={{ done.client.id }}"
             hx-target="closest .diag-fix" hx-swap="outerHTML" hx-disabled-elt="this"
-            hx-confirm="Put back exactly what this fix changed?">{{ icon('rotate-ccw', '13') }} Undo</button>
+            data-confirm-title="Undo fix" data-confirm-label="Undo" hx-confirm="Put back exactly what this fix changed?">{{ icon('rotate-ccw', '13') }} Undo</button>
 </div>
 
 {% elif mode == 'undone' %}

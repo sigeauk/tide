@@ -312,7 +312,7 @@
             <div class="form-footer">
                 <button name="Delete" type="button" class="btn btn-danger"
                         hx-delete="/api/inventory/systems/{{ system.id }}"
-                        hx-confirm="Delete '{{ system.name }}' and ALL its devices and packages? This cannot be undone."
+                        data-confirm-title="Delete system" data-confirm-label="Delete" hx-confirm="Delete '{{ system.name }}' and ALL its devices and packages? This cannot be undone."
                         hx-target="body"
                         hx-push-url="/systems">
                     {{ icon('trash-2', '14') }} Delete

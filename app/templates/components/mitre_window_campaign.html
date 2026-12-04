@@ -11,8 +11,8 @@
     {% call panel('details', 'Details') %}
       <dl class="rm-facts">
         <div><dt>ID</dt><dd>{{ detail.id }}</dd></div>
-        <div><dt>First seen</dt><dd>{{ detail.first_seen[:10] if detail.first_seen else '—' }}</dd></div>
-        <div><dt>Last seen</dt><dd>{{ detail.last_seen[:10] if detail.last_seen else '—' }}</dd></div>
+        <div><dt>First seen</dt><dd>{{ (detail.first_seen or '')[:10] | or_dash }}</dd></div>
+        <div><dt>Last seen</dt><dd>{{ (detail.last_seen or '')[:10] | or_dash }}</dd></div>
         <div><dt>Techniques</dt><dd>{{ detail.techniques | length }}</dd></div>
         <div><dt>Software</dt><dd>{{ detail.software | length }}</dd></div>
       </dl>

@@ -182,7 +182,7 @@ KNOWN: Dict[str, Issue] = {i.id: i for i in (
           "event.ingested as its timestamp override."),
     Issue("ingest_late", "Events arrive later than the rule looks back", "engineer", "warning", "rule",
           "Events reach the rule's index patterns later than it looks back beyond its run interval, by when each "
-          "happened, so the late ones fall between runs and are never searched. Measured at each sync on the last "
+          "happened, so the late ones fall between runs and are never searched. Measured each time the checks run, on the last "
           "hour's events (event.ingested against @timestamp); rules that search by event.ingested aren't affected. "
           "One finding per rule, naming each late pattern; Little or no additional look-back isn't listed beside it.",
           "Find what holds events up between the source and Elasticsearch (agents, queues, pipelines). In the rules, "
@@ -257,10 +257,10 @@ KNOWN: Dict[str, Issue] = {i.id: i for i in (
           "rules are rightly rare.",
           "Check whether it still earns its alerts. A rule meant to be rare can be muted.", kind="tuning"),
     Issue("cases_unreadable", "Cases couldn't be read", "engineer", "warning", "destination",
-          "TIDE couldn't read this space's closed cases at the last sync, so it can't tell which of its alerts sit "
+          "TIDE couldn't read this space's closed cases the last time the checks ran, so it can't tell which of its alerts sit "
           "in closed cases, or take outcomes from them. Kibana refuses a key without Cases read.",
           "Give the SIEM's API key Cases read under Security in this space (feature_securitySolutionCasesV3.read "
-          "on 8.19), then sync again.", kind="tuning"),
+          "on 8.19), then Run checks again.", kind="tuning"),
     Issue("wazuh_agents_disconnected", "Wazuh agents disconnected", "engineer", "warning", "destination",
           "Agents of this destination haven't reported to the Wazuh manager within the time the client expects new "
           "data, so nothing they see is alerted on or scanned. It is an error when none of them has, as the "
@@ -274,9 +274,10 @@ KNOWN: Dict[str, Issue] = {i.id: i for i in (
           "Check that the manager's and the indexer's read-only users have the permissions TIDE needs (Test "
           "connection in Integrations names what is missing) and that the indexer is up, then sync again."),
     Issue("alerts_unreadable", "Alerts couldn't be read", "engineer", "warning", "destination",
-          "TIDE couldn't read this space's alerts at the last sync, so it can't tell which rules are noisy or silent here.",
+          "TIDE couldn't read this space's alerts the last time it asked (Elastic's when the checks run, Wazuh's at a sync), "
+          "so it can't tell which rules are noisy or silent here.",
           "Give the SIEM's API key read access to the space's alerts index (.alerts-security.alerts-<space>), then "
-          "sync again."),
+          "Run checks again (a Wazuh destination: sync it)."),
     Issue("never_run", "Enabled but never run", "engineer", "warning", "rule",
           "Kibana has no run recorded for this enabled rule.",
           "Check the rule in Kibana and Kibana's task manager."),
@@ -290,7 +291,7 @@ KNOWN: Dict[str, Issue] = {i.id: i for i in (
     Issue("sync_step_failed", "A step of the last sync failed", "tide", "warning", "destination",
           "The last sync read the rules, but a step TIDE runs after reading them failed, so what that step keeps "
           "(such as rule history, score history or Rule Monitoring itself) wasn't brought up to date.",
-          "Sync again. If the step fails again, Settings → Diagnostics → Sync activity shows its error: report "
+          "Sync again, or Run checks if it was a check's step. If the step fails again, Settings → Diagnostics → Sync activity shows its error: report "
           "it with TIDE's log from that time."),
     Issue("shared_rule_id", "Rules sharing a rule id in Kibana", "tide", "warning", "rule",
           "Kibana holds a custom copy beside this rule under the same rule id, usually beside one of Elastic's "
@@ -325,7 +326,7 @@ KNOWN: Dict[str, Issue] = {i.id: i for i in (
           "except more than intended.",
           "Check the exception in the rule's Exceptions section, and its history."),
     Issue("exception_list_missing", "Exception list not in Kibana", "author", "warning", "rule",
-          "The rule names an exception list Kibana doesn't have: asked for it at the last sync, Kibana answered "
+          "The rule names an exception list Kibana doesn't have: asked for it the last time the checks ran, Kibana answered "
           "that no list with that id exists. The list was deleted, or the rule came from somewhere it existed, so "
           "the rule has none of the exceptions it was meant to have from it.",
           "Link the rule to the list it should use (Kibana's shared exception lists), or, if the list was deleted on "
@@ -823,7 +824,7 @@ def missing_list_findings(lists: List[Tuple[str, str]], missing: Dict[Tuple[str,
             name = missing[(space, list_id)]
             called = f'"{name}" ({list_id})' if name else list_id
             out.append(("exception_list_missing", list_id, KNOWN["exception_list_missing"].severity,
-                        f"Kibana has no exception list {called}, which the rule names: at the last sync it answered "
+                        f"Kibana has no exception list {called}, which the rule names: the last time the checks ran it answered "
                         "that no list with that id exists, so the rule has no exceptions from it."))
     return out
 
@@ -1620,7 +1621,7 @@ def detect(db, conn, scopes: Optional[Set[Tuple[str, str]]] = None,
                 add("wazuh_agents_disconnected", "", siem_id, space, "", "error" if len(gone) == total else "warning",
                     f"{'All' if len(gone) == total else len(gone)} of the {total} agent{'s' if total != 1 else ''} "
                     f"not seen in {data_freshness.hours_text(default_hours)}: {names}{more}.")
-    # A space whose alerts the SIEM's key couldn't read at the last sync (#68).
+    # A space whose alerts the SIEM's key couldn't read when they were last asked for (#68): Elastic's at the checks.
     if rule_keys is None:
         reads = rule_alerts.reads(conn)
         try:
@@ -1631,13 +1632,14 @@ def detect(db, conn, scopes: Optional[Set[Tuple[str, str]]] = None,
             if not read["ok"] and wanted(siem_id, space):
                 source = "Wazuh" if siem_id in wazuh_ids else "Kibana"
                 add("alerts_unreadable", "", siem_id, space, "", KNOWN["alerts_unreadable"].severity,
-                    f"{source} didn't give its alerts at the last sync: {read['error'] or 'no answer'}.")
+                    f"{source} didn't give its alerts {'at the last sync' if source == 'Wazuh' else 'the last time the checks ran'}: "
+                    f"{read['error'] or 'no answer'}.")
         # A space whose closed cases the key couldn't read, while its alerts were (rule tuning, R30).
         from app.services import rule_outcomes
         for (siem_id, space), read in rule_outcomes.reads(conn).items():
             if not read["cases_ok"] and (reads.get((siem_id, space)) or {}).get("ok") and wanted(siem_id, space):
                 add("cases_unreadable", "", siem_id, space, "", KNOWN["cases_unreadable"].severity,
-                    f"Kibana didn't give its closed cases at the last sync: {read['cases_error'] or 'no answer'}.")
+                    f"Kibana didn't give its closed cases the last time the checks ran: {read['cases_error'] or 'no answer'}.")
     return found
 
 
@@ -2008,27 +2010,32 @@ def report_rule_health_markdown(health: Dict[str, Any], synced: str, technical: 
 def failed_steps(client_id: Optional[str], destinations: Iterable[Tuple[str, str]]) -> List[Dict[str, Any]]:
     """``sync_step_failed`` findings from the client's last finished rule sync (sync_runs
     ``detail.steps_failed``): one per failed step, its cause, and per destination that sync covered
-    (a sync of one destination covers only it). Gone once a later sync's steps succeed. Never raises."""
+    (a sync of one destination covers only it). Gone once a later sync's steps succeed. A check's step
+    (sync_runs.checking) stays until the checks run again: a sync of the rules only doesn't clear it. Never raises."""
     if not client_id:
         return []
     from app.services import sync_runs
     try:
-        run = sync_runs.last_finished_rule_sync(client_id)
+        runs = [sync_runs.last_finished_rule_sync(client_id)]
+        if runs[0] and not sync_runs.ran_checks(runs[0]):
+            runs.append(sync_runs.last_finished_rule_sync(client_id, checks=True))
     except Exception:
         logger.warning("Could not read the last sync of client %s", client_label(client_id), exc_info=True)
         return []
-    steps = {s["step"]: s["error"] for s in ((run or {}).get("detail") or {}).get("steps_failed") or []}
-    if not steps:
-        return []
-    scope = run.get("scope") or {}
-    covered = [(s, sp) for s, sp in destinations if not scope.get("siem_id")
-               or (s == scope["siem_id"] and sp == str(scope.get("space") or "default"))]
-    when = run.get("finished_at") or run.get("started_at")
-    at = f" at the sync of {when:%Y-%m-%d %H:%M}" if when else ""
-    return [{"issue": "sync_step_failed", "cause": step, "siem_id": siem_id, "space": space, "rule_id": "",
-             "severity": "warning", "first_seen": when, "resolved_at": None, "name": None, "enabled": True,
-             "detail": f"{step} failed{at}: {error}"}
-            for step, error in steps.items() for siem_id, space in covered]
+    out: List[Dict[str, Any]] = []
+    for n, run in enumerate(r for r in runs if r):
+        steps = {s["step"]: s["error"] for s in (run.get("detail") or {}).get("steps_failed") or []
+                 if not n or s.get("checks")}
+        scope = run.get("scope") or {}
+        covered = [(s, sp) for s, sp in destinations if not scope.get("siem_id")
+                   or (s == scope["siem_id"] and sp == str(scope.get("space") or "default"))]
+        when = run.get("finished_at") or run.get("started_at")
+        at = f" at the sync of {when:%Y-%m-%d %H:%M}" if when else ""
+        out += [{"issue": "sync_step_failed", "cause": step, "siem_id": siem_id, "space": space, "rule_id": "",
+                 "severity": "warning", "first_seen": when, "resolved_at": None, "name": None, "enabled": True,
+                 "detail": f"{step} failed{at}: {error}"}
+                for step, error in steps.items() for siem_id, space in covered]
+    return out
 
 
 def pending_changes(client_id: Optional[str]) -> List[Dict[str, Any]]:
@@ -2175,6 +2182,9 @@ def view(conn, destinations: List[Dict[str, Any]], filters: Dict[str, Any],
                        names, scope, all_rules, now)
     metrics["muted_causes"] = len({_fix_key(f) for f in muted if f["ack"]})
     metrics["muted_rules"] = len({_item(f) for f in muted if f["mute"]})
+    if client_id:
+        from app.services import sync_runs
+        metrics["last_checked"] = sync_runs.last_checked(client_id, names)
     if show == "open":
         groups = _group([f for f in found if not (f["ack"] or f["mute"])], group)
         if muted:

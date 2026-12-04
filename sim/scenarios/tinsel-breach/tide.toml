@@ -1,0 +1,98 @@
+# What a simulation of this scenario sets up in its client's TIDE when it starts, and removes when it
+# ends: the attack as a baseline, the systems it hit (with the baseline applied, counting the
+# simulation's space as their coverage), and the steps known to be uncovered. The rules in rules.toml are
+# mapped to the baseline's techniques by their `covers`, which is a technique's title here.
+#
+# priority: critical, high, medium or low. category: identity, endpoint, network, email, secops (and TIDE's others).
+# [threat_actor]: the attacker, as a threat actor on the client's Threat Landscape, using the baseline's
+# techniques (name and description; origin and aliases optional).
+
+[baseline]
+name = "Operation Tinsel Breach: Krampus_0x"
+description = "How Krampus_0x got into North Pole Logistics through a fake wish list on 8 December 2026, reached the Naughty-or-Nice database with a service account's saved password, moved 14 children to the nice list and deleted the record of it. Four stages: initial access, execution and command and control, lateral movement, impact and anti-forensics."
+
+[[baseline.technique]]
+tactic = "Initial Access"
+techniques = ["T1566.002"]
+title = "Phishing email with a link to a fake wish list"
+priority = "high"
+category = "email"
+description = "At 02:14 timmy.7@northpole-gifts.xyz sends santa@northpole.local \"My Secret Xmas List!!\", linking to http://northpole-gifts.xyz/wish?id=8841 (203.0.113.42), a lookalike of the company's own name."
+
+[[baseline.technique]]
+tactic = "Execution"
+techniques = ["T1204.002"]
+title = "Wish-list viewer run from the browser"
+priority = "critical"
+category = "endpoint"
+description = "Outlook on ELF-WS-04 opens the link in Edge, which saves WishList_Viewer.exe in barnaby.elf's Temp folder; Barnaby runs it from Edge at 02:17."
+
+[[baseline.technique]]
+tactic = "Command and Control"
+techniques = ["T1071.001", "T1571"]
+title = "Beacon to the C2 server on port 8443"
+priority = "high"
+category = "network"
+description = "WishList_Viewer.exe calls c2.krampus-lair.org (198.51.100.77) over HTTPS on port 8443 about once a minute, with the user agent SleighBeacon/1.0, and runs what it is sent through cmd.exe."
+
+[[baseline.technique]]
+tactic = "Discovery"
+techniques = ["T1033", "T1087.001", "T1087.002"]
+title = "Account discovery on the workstation"
+priority = "medium"
+category = "endpoint"
+description = "whoami /all, net user and net user svc_sleigh_sync /domain, run through the beacon from 02:29."
+
+[[baseline.technique]]
+tactic = "Credential Access"
+techniques = ["T1555.004"]
+title = "Saved service-account password found"
+priority = "high"
+category = "identity"
+description = "Refused by NICE-DB-01 as barnaby.elf (4625), the attacker runs cmdkey /list and finds svc_sleigh_sync's password saved in Windows Credential Manager for NICE-DB-01.northpole.local:1433."
+
+[[baseline.technique]]
+tactic = "Lateral Movement"
+techniques = ["T1078.002"]
+title = "Service account used to reach the database server"
+priority = "critical"
+category = "identity"
+description = "sqlcmd on ELF-WS-04 logs on to NICE-DB-01 (10.24.50.10) as svc_sleigh_sync from 02:33: 4648 on the workstation, an NTLM network logon (4624) on the server. The account normally logs on only from APP-SYNC-01, with Kerberos."
+
+[[baseline.technique]]
+tactic = "Impact"
+techniques = ["T1565.001"]
+title = "Naughty-or-Nice list statuses changed"
+priority = "critical"
+category = "endpoint"
+description = "At 02:41, 14 UPDATE statements set children in nice_list_2026 from NAUGHTY to NICE, CHILD-9042 (Timmy Turner-Vance) first."
+
+[[baseline.technique]]
+tactic = "Defense Evasion"
+techniques = ["T1070"]
+title = "Change history deleted from audit_history"
+priority = "high"
+category = "secops"
+description = "At 02:46 a DELETE removes the 14 rows audit_history kept of the changes, and at 02:47 the SQL scripts are deleted from Temp. SQL Server's own audit, sent to Elastic, still has every statement."
+
+[threat_actor]
+name = "Krampus_0x"
+description = "A lone operator who changes records for whoever pays: here, children's places on the Naughty-or-Nice list. Gets in with lookalike domains and a remote-access tool that calls itself SleighBeacon, and moves on with passwords that users have saved."
+
+[[system]]
+name = "Night-shift logistics workstations"
+description = "The logistics elves' desktops, which watch Santa's shared mailbox and plan the sleigh routes."
+hosts = [{ name = "ELF-WS-04", ip = "10.24.12.14", os = "Windows 11" }]
+
+[[system]]
+name = "Naughty-or-Nice database"
+description = "SQL Server on NICE-DB-01: the nice list, toy inventory and dispatch queue, used by the review app and the toy-inventory sync."
+hosts = [{ name = "NICE-DB-01", ip = "10.24.50.10", os = "Windows Server 2022" }]
+
+[[known_gap]]
+technique = "Phishing email with a link to a fake wish list"
+reason = "Mail filtering is left to the mail gateway, which passed the lookalike domain as clean. Its log reaches Elastic, but no rule reads it."
+
+[[known_gap]]
+technique = "Change history deleted from audit_history"
+reason = "SQL Server's audit reaches Elastic, but no rule watches deletes on the audit tables: the deletion shows only to someone who searches for it."

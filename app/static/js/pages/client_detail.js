@@ -1,8 +1,8 @@
 /*
  * A client's page (pages/admin/client_detail.html) and its sections: its tabs, Edit client, Move a
- * system to another client, Linked SIEMs (partials/client_siems.html: a destination's edit popover,
+ * system to another client (a system's ⋮), Linked SIEMs (partials/client_siems.html: a destination's edit popover,
  * colour swatches, the Add SIEM form's spaces), validation mode (partials/client_validation.html), GitLab Projects (partials/client_gitlab.html:
- * the edit popover is the destinations' one; Link a project's fields follow what it is for).
+ * Add project's and Edit's fields follow what it is for; the ⚠ reason is the destinations' popover).
  */
 (function () {
     'use strict';
@@ -33,9 +33,8 @@
         }
     }
 
-    // ── Move a system (from the Manage Systems dialog) ──
+    // ── Move a system to another client (a system's ⋮ in Systems) ──
     function moveSystem(e, el) {
-        $('edit-systems-modal').style.display = 'none';
         $('move-system-id').value = el.dataset.id;
         $('move-system-name').textContent = el.dataset.name;
         $('move-target-client').value = '';
@@ -44,9 +43,8 @@
     }
 
     // ── Linked SIEMs ──
-    // A destination's edit popover ("…"): one open at a time, closed by a click anywhere else.
-    // From a row's ⋮ (Edit), the box's Cancel, or a GitLab project's ⚠ (why it needs attention).
-    // The click goes on, so the ⋮ menu closes; the listener below leaves the box open for it.
+    // A GitLab project's ⚠ (why it needs attention) opens a small box beside it: one open at a
+    // time, closed by a click anywhere else. (A destination's Edit is a dialog, from its ⋮.)
     function toggleEdit(e, btn) {
         var el = $(btn.dataset.target);
         if (!el) return;
@@ -59,7 +57,7 @@
         document.querySelectorAll('.client-siem-edit-popover').forEach(function (p) { p.style.display = 'none'; });
     });
 
-    // Colour swatches (edit popover + Add SIEM form) write into the row's <input type="color">
+    // Colour swatches (a destination's Edit and the Add SIEM form) write into the row's <input type="color">
     // and show the pick in the swatch row itself. A colour picked by hand is the destination's own:
     // it unticks Match its colour in Kibana (#132), whose swatches are dimmed while it is ticked.
     function ownColor(row) {
@@ -174,7 +172,7 @@
     }
 
     // ── GitLab Projects ──
-    // Link a project, or its pencil: only rule backup has a branch, a folder and destinations.
+    // Add project, or a project's Edit: only rule backup has a branch, a folder and destinations.
     function gitlabUses(e, box) {
         var form = box.closest('form');
         var backup = form && form.querySelector('input[name="use"][value="backup"]');

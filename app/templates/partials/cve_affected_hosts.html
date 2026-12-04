@@ -75,7 +75,7 @@
                             hx-delete="/api/inventory/cve/{{ cve_id }}/detect/{{ det.id }}/apply-system/{{ grp.system_id }}"
                             hx-target="#cve-affected-section"
                             hx-swap="innerHTML"
-                            hx-confirm="Remove this detection from all hosts in {{ grp.system_name }}?"
+                            data-confirm-title="Remove detection" data-confirm-label="Remove" hx-confirm="Remove this detection from all hosts in {{ grp.system_name }}?"
                            >
                         {{ icon('x', '13') }}
                     </button>
@@ -128,7 +128,7 @@
                     <button name="Delete Blind Spots" type="button" class="rm-x" title="Remove" aria-label="Remove"
                             hx-delete="/api/blind-spots/{{ bs.id }}?entity_type=cve&entity_id={{ cve_id }}"
                             hx-target="#cve-affected-section" hx-swap="innerHTML"
-                            hx-confirm="Remove blind spot for {{ h.name }}?">{{ icon('x', '13') }}</button>
+                            data-confirm-title="Remove blind spot" data-confirm-label="Remove" hx-confirm="Remove blind spot for {{ h.name }}?">{{ icon('x', '13') }}</button>
                 </div>
                 {% endif %}
                 {% endfor %}
@@ -167,12 +167,12 @@
                     {% set ns_shown_dets.ids = ns_shown_dets.ids + [det.id] %}
                     <span class="badge badge-success fs-2xs inline-flex items-center gap-xs mb-xs">
                         {{ icon('check','9') }} {{ det.note[:20] if det.note else det.rule_ref[:20] if det.rule_ref else 'Rule' }}
-                        <button name="Delete Applied Detection" class="btn btn-danger btn-sm u-bg-transparent aff-remove-btn"
+                        <button name="Delete Applied Detection" type="button" class="rm-x" title="Remove" aria-label="Remove"
                                 hx-delete="/api/inventory/applied-detection/{{ ad.id }}?cve_id={{ cve_id }}"
                                 hx-target="#cve-affected-section"
                                 hx-swap="innerHTML"
-                                hx-confirm="Remove detection from {{ h.name }}?">
-                            {{ icon('x','8') }}
+                                data-confirm-title="Remove detection" data-confirm-label="Remove" hx-confirm="Remove detection from {{ h.name }}?">
+                            {{ icon('x', '13') }}
                         </button>
                     </span>
                     {% endif %}

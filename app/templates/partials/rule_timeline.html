@@ -23,7 +23,7 @@
                 {% else %}<span class="badge badge-default">{{ event.action.title() }}</span>{% endif %}
               </td>
               <td>{{ event.actor_name or 'system' }}</td>
-              <td>{{ event.created_at.strftime('%Y-%m-%d %H:%M:%S') if event.created_at else 'N/A' }}</td>
+              <td>{{ (event.created_at.strftime('%Y-%m-%d %H:%M:%S') if event.created_at else '') | or_dash }}</td>
               <td>
                 {% if event.detail.get('message') %}<div>{{ event.detail.get('message') }}</div>{% endif %}
                 {% if event.detail.get('reason') %}<div class="event-reason">Reason: {{ event.detail.get('reason') }}</div>{% endif %}
@@ -60,7 +60,7 @@
             <div class="timeline-content">
               <div class="event-meta">
                 <span class="actor">{{ event.actor_name or 'system' }}</span>
-                <span class="timestamp">{{ event.created_at.strftime('%Y-%m-%d %H:%M:%S') if event.created_at else 'N/A' }}</span>
+                <span class="timestamp">{{ (event.created_at.strftime('%Y-%m-%d %H:%M:%S') if event.created_at else '') | or_dash }}</span>
               </div>
               {% if event.detail.get('message') %}
                 <div class="event-detail">{{ event.detail.get('message') }}</div>
@@ -98,11 +98,11 @@
           <tbody>
             {% for row in score_history %}
               <tr>
-                <td>{{ row.created_at.strftime('%Y-%m-%d %H:%M:%S') if row.created_at else 'N/A' }}</td>
-                <td>{{ row.score if row.score is not none else 'N/A' }}</td>
-                <td>{{ row.quality_score if row.quality_score is not none else 'N/A' }}</td>
-                <td>{{ row.meta_score if row.meta_score is not none else 'N/A' }}</td>
-                <td>{{ row.score_highlights if row.score_highlights is not none else 'N/A' }}</td>
+                <td>{{ (row.created_at.strftime('%Y-%m-%d %H:%M:%S') if row.created_at else '') | or_dash }}</td>
+                <td>{{ row.score | or_dash }}</td>
+                <td>{{ row.quality_score | or_dash }}</td>
+                <td>{{ row.meta_score | or_dash }}</td>
+                <td>{{ row.score_highlights | or_dash }}</td>
               </tr>
             {% endfor %}
           </tbody>

@@ -41,7 +41,7 @@
             <span class="scoring-editor__actions">
                 <button name="Reset Scoring" type="button" class="btn btn-secondary btn-sm"
                         hx-post="/api/management/clients/{{ client.id }}/scoring/reset" hx-target="#client-scoring" hx-swap="outerHTML"
-                        hx-confirm="Reset {{ client.name }} to the default weights? Its rules are re-scored straight away.">
+                        data-confirm-title="Reset to defaults" data-confirm-label="Reset" hx-confirm="Reset {{ client.name }} to the default weights? Its rules are re-scored straight away.">
                     Reset to defaults
                 </button>
                 <button name="Save Scoring" type="submit" class="btn btn-primary btn-sm">{{ icon('save', '14') }} Save and re-score</button>

@@ -72,7 +72,7 @@
                     {{ state_badge(lifecycle_state, lifecycle_title | default("")) }}
                     {{ upstream_badge(upstream) }}
                     <span class="sev-pill sev-{{ sev_value }}">{{ sev_value | upper }}</span>
-                    <span class="rm-header__meta">{{ icon('user', '12') }} {{ rule.author | default('-') }}</span>
+                    <span class="rm-header__meta">{{ icon('user', '12') }} {{ rule.author | or_dash }}</span>
                 </div>
             </div>
 
@@ -84,7 +84,7 @@
                                        ~ {'expired': ' · expired', 'amber': ' · due for validation'}.get(val_status, '') %}
                     {% endif %}
                     <span class="status-pill status-{{ val_class }} rm-valdate{% if just_validated %} rm-validated--flash{% endif %}" role="status"
-                          title="{{ val_title if rule.validation_date else 'Never validated' }}">{{ rule.validation_date.strftime('%Y-%m-%d') if rule.validation_date else 'N/A' }}</span>
+                          title="{{ val_title if rule.validation_date else 'Never validated' }}">{{ rule.validation_date.strftime('%Y-%m-%d') if rule.validation_date else 'Never' }}</span>
                     <button name="Validate Rule" class="btn btn-primary"
                             hx-post="/api/rules/{{ rule.rule_id }}/validate?{{ scope_qs }}"
                             hx-target="#modal-container" hx-swap="innerHTML"
@@ -166,7 +166,7 @@
                         title="Recreate this rule in its SIEM (disabled) and make it active again"
                         hx-post="/api/promotion/{{ rule.rule_id }}/restore?{{ scope_qs }}"
                         hx-target="body" hx-swap="beforeend" hx-include="unset" hx-indicator="closest .rm-overflow"
-                        hx-confirm="Recreate this rule in its SIEM? It is restored disabled, so nothing starts alerting until you enable it.">
+                        data-confirm-title="Restore rule" data-confirm-label="Restore" hx-confirm="Recreate this rule in its SIEM? It is restored disabled, so nothing starts alerting until you enable it.">
                     {{ icon('rotate-ccw', '14') }}<span>Restore</span>
                 </button>
                 {% endif %}
@@ -233,11 +233,11 @@
                     <div class="history-timeline rm-timeline" id="history-timeline-list">
                         {% for entry in history_entries %}
                         {% set ts_iso = entry.created_at.isoformat() if entry.created_at else '' %}
-                        {% set ts_text = entry.created_at.strftime('%Y-%m-%d %H:%M') if entry.created_at else 'N/A' %}
+                        {% set ts_text = entry.created_at.strftime('%Y-%m-%d %H:%M') if entry.created_at else '' %}
                         {% if entry.expandable %}
                         <details class="history-row history-kind-{{ entry.kind }}" data-history-row data-user="{{ entry.actor }}" data-kind="{{ entry.kind }}" data-time="{{ ts_iso }}">
                             <summary>
-                                <span class="history-time">{{ ts_text }}</span>
+                                <span class="history-time">{{ ts_text | or_dash }}</span>
                                 <span class="history-action-badge">{{ entry.badge }}</span>
                                 <span class="history-user">{{ entry.actor }}</span>
                             </summary>
@@ -278,7 +278,7 @@
                         {% else %}
                         <div class="history-row history-kind-{{ entry.kind }}" data-history-row data-user="{{ entry.actor }}" data-kind="{{ entry.kind }}" data-time="{{ ts_iso }}">
                             <div class="history-row-head">
-                                <span class="history-time">{{ ts_text }}</span>
+                                <span class="history-time">{{ ts_text | or_dash }}</span>
                                 <span class="history-action-badge">{{ entry.badge }}</span>
                                 <span class="history-user">{{ entry.actor }}</span>
                             </div>
@@ -338,7 +338,7 @@
 
                 {# Its alerts (rule_alerts.for_rule, #68): each of the last 30 days as a bar (UTC days; hover
                    for the count), then those days' alerts by status, and the total since TIDE counts back.
-                   As of the last sync. Only once its space's alerts have been read. #}
+                   As of the last checks (Run checks, the maintenance window). Only once its space's alerts have been read. #}
                 {% if alerts %}
                 <div class="rm-panel rm-panel--chart is-collapsed" data-fold="alerts" data-section="alerts" data-section-label="Alerts">
                     <div class="rm-panel__head">
@@ -349,7 +349,7 @@
                         {{ drag_ctl('Alerts') }}
                     </div>
                     {% if not alerts.read.ok %}
-                    <p class="rm-note rm-note--warn">{{ icon('triangle-alert', '13') }} Its alerts couldn't be read at the last sync{% if alerts.read.error %}: {{ alerts.read.error }}{% endif %}.{% if alerts.total %} These are from the sync before.{% endif %}</p>
+                    <p class="rm-note rm-note--warn">{{ icon('triangle-alert', '13') }} Its alerts couldn't be read the last time the checks ran{% if alerts.read.error %}: {{ alerts.read.error }}{% endif %}.{% if alerts.total %} These are from the time before.{% endif %}</p>
                     {% endif %}
                     {% if alert_chart %}
                     <svg class="rm-chart" viewBox="0 0 {{ alert_chart.width }} {{ alert_chart.height }}" role="img"
@@ -383,7 +383,7 @@
                     </dl>
                     </div>
                     {% else %}
-                    <p class="rm-empty">No alerts in the last {{ alerts.total_days }} days{% if alerts.read.read_at %}, as of the last sync ({{ alerts.read.read_at.strftime('%Y-%m-%d %H:%M') }}){% endif %}.</p>
+                    <p class="rm-empty">No alerts in the last {{ alerts.total_days }} days{% if alerts.read.read_at %}, as of the last checks ({{ alerts.read.read_at.strftime('%Y-%m-%d %H:%M') }}){% endif %}.</p>
                     {% endif %}
                 </div>
                 {% endif %}
@@ -520,7 +520,7 @@
                             title="Raise a GitLab issue for this rule, with these problems, or copy it as Markdown">{{ icon_text('plus-circle', 'Raise issue', '13') }}</button>
                     {% endif %}
                     <p class="text-muted fs-sm">{% if not rule.enabled %}The rule is disabled: these would stop it working if it were switched on. {% endif %}As of
-                        the last sync. Act on them in <a href="/rule-monitoring?rules=all&amp;group=rule&amp;search={{ rule.name | urlencode }}"
+                        the last sync, and the last checks of the rule's data and alerts. Act on them in <a href="/rule-monitoring?rules=all&amp;group=rule&amp;search={{ rule.name | urlencode }}"
                         title="Open Rule Monitoring on this rule">Rule Monitoring</a>.</p>
                     </div>
                 </details>
@@ -666,7 +666,7 @@
                         </div>
                         {% endfor %}
                     </div>
-                    <p class="text-muted fs-sm">As GitLab had them when TIDE last looked: at the last sync, or <strong>Sync this rule</strong>. Raise
+                    <p class="text-muted fs-sm">As GitLab had them when TIDE last looked: when the checks last ran, or <strong>Sync this rule</strong>. Raise
                         another, or comment on one of these, with <strong>Raise issue…</strong> in the window's menu.</p>
                     </div>
                 </details>
@@ -863,7 +863,7 @@
                 </div>
                 {% endif %}
 
-                {# The items of the exception lists the rule uses (#75), as the last sync read them: each
+                {# The items of the exception lists the rule uses (#75), as the last checks read them: each
                    item's conditions (an event is excepted when all of them hold), who added it and when.
                    One matching almost anything is marked; one past its expiry no longer applies. #}
                 {% if exceptions and exceptions.lists %}
@@ -873,7 +873,7 @@
                     {% for lst in exceptions.lists %}
                     <p class="rm-label" title="List {{ lst.list_id }}">{{ lst.label }}</p>
                     {% if lst.missing %}<p class="rm-empty">Not in Kibana: Kibana has no list with this id, so it excepts nothing.</p>
-                    {% elif not lst.read %}<p class="rm-empty">Not read yet: the next sync reads it.</p>
+                    {% elif not lst.read %}<p class="rm-empty">Not read yet: the next time the checks run, they read it.</p>
                     {% elif not lst.list_items %}<p class="rm-empty">No items.</p>{% endif %}
                     {% if lst.list_items %}
                     <div class="rm-items">
@@ -944,7 +944,7 @@
                                         {% elif f.state == 'unknown' %}<span class="text-warning">?</span>
                                         {% else %}<span class="text-danger">{{ icon('x','12') }}</span>{% endif %}
                                     </td>
-                                    <td>{% if f.state == 'found' %}{{ f.type or '-' }}{% elif f.state == 'na' %}<span class="text-muted">{{ 'Alternative, not in the data' if f.note == 'alternative' else 'Optional, not in the data' }}</span>{% elif f.state == 'unknown' %}<span class="text-muted">Not checked</span>{% else %}<span class="text-muted">Not in this index</span>{% endif %}</td>
+                                    <td>{% if f.state == 'found' %}{{ f.type | or_dash }}{% elif f.state == 'na' %}<span class="text-muted">{{ 'Alternative, not in the data' if f.note == 'alternative' else 'Optional, not in the data' }}</span>{% elif f.state == 'unknown' %}<span class="text-muted">Not checked</span>{% else %}<span class="text-muted">Not in this index</span>{% endif %}</td>
                                 </tr>
                                 {% endfor %}
                             </tbody>
@@ -1068,7 +1068,7 @@
                         <button name="Unlink From Elastic" type="button" class="btn btn-secondary btn-sm"
                                 hx-post="/api/rules/{{ rule.rule_id }}/unlink-upstream?{{ scope_qs }}"
                                 hx-target="body" hx-swap="beforeend" hx-include="unset"
-                                hx-confirm="Unlink this rule from {{ upstream.source }}'s &quot;{{ upstream.name or upstream.upstream_id }}&quot;? TIDE then treats it as your own rule and no longer shows {{ upstream.source }}'s updates for it.{% if holds_elastic_id %} It also gives it its own rule id, in place of Elastic's: TIDE creates it again in Kibana under a new rule id and deletes this one. Kibana keeps this rule's past alerts and runs with the original.{% else %} Nothing changes in Kibana.{% endif %}">{{ icon_text('unlink', 'Unlink from ' ~ upstream.source, '13') }}</button>
+                                data-confirm-title="Unlink from {{ upstream.source }}" data-confirm-label="Unlink" hx-confirm="Unlink this rule from {{ upstream.source }}'s &quot;{{ upstream.name or upstream.upstream_id }}&quot;? TIDE then treats it as your own rule and no longer shows {{ upstream.source }}'s updates for it.{% if holds_elastic_id %} It also gives it its own rule id, in place of Elastic's: TIDE creates it again in Kibana under a new rule id and deletes this one. Kibana keeps this rule's past alerts and runs with the original.{% else %} Nothing changes in Kibana.{% endif %}">{{ icon_text('unlink', 'Unlink from ' ~ upstream.source, '13') }}</button>
                         {% endif %}
                     </div>
                     {% else %}
@@ -1121,7 +1121,7 @@
                         <button name="Give Own Rule Id" type="button" class="btn btn-secondary btn-sm"
                                 hx-post="/api/promotion/{{ rule.rule_id }}/own-rule-id?{{ scope_qs }}"
                                 hx-target="body" hx-swap="beforeend" hx-include="unset"
-                                hx-confirm="Give this rule its own rule id? TIDE creates it again in Kibana under a new rule id and deletes this one. Kibana keeps this rule's past alerts and runs with the original.">{{ icon_text('copy', 'Give it its own rule id', '13') }}</button>
+                                data-confirm-title="Give it its own rule id" data-confirm-label="Give it its own id" hx-confirm="Give this rule its own rule id? TIDE creates it again in Kibana under a new rule id and deletes this one. Kibana keeps this rule's past alerts and runs with the original.">{{ icon_text('copy', 'Give it its own rule id', '13') }}</button>
                     </div>
                     {% endif %}
                     {% for copy in shared_copies %}

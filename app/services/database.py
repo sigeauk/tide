@@ -12312,6 +12312,21 @@ class DatabaseService:
             ).fetchall()
             return [r[0] for r in rows]
 
+    def landing_client_id(self, user_id: str, any_client: bool = False) -> Optional[str]:
+        """The client a sign-in opens: the person's default client when they hold a role on it, else
+        the first of their clients (by name) they do hold one on. With no role anywhere, or
+        ``any_client`` (a super admin, who needs none), their default client, else their first."""
+        with self.get_shared_connection() as conn:
+            rows = conn.execute(
+                "SELECT uc.client_id, uc.is_default, EXISTS (SELECT 1 FROM user_roles ur "
+                "WHERE ur.user_id = uc.user_id AND ur.client_id = uc.client_id) "
+                "FROM user_clients uc JOIN clients c ON c.id = uc.client_id "
+                "WHERE uc.user_id = ? ORDER BY c.name",
+                [user_id],
+            ).fetchall()
+        usable = [r for r in rows if any_client or r[2]] or rows
+        return next((r[0] for r in usable if r[1]), usable[0][0] if usable else None)
+
     def assign_user_to_client(self, user_id: str, client_id: str, is_default: bool = False):
         """Assign a user to a client."""
         with self.get_shared_connection() as conn:

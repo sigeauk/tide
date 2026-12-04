@@ -45,20 +45,20 @@
             <span class="badge badge-danger ml-sm fs-xs">CVE</span>
             {% endif %}
         </td>
-        <td class="py-sm px-sm text-muted">{{ sw.version or '—' }}</td>
-        <td class="py-sm px-sm text-muted">{{ sw.vendor or '—' }}</td>
+        <td class="py-sm px-sm text-muted">{{ sw.version | or_dash }}</td>
+        <td class="py-sm px-sm text-muted">{{ sw.vendor | or_dash }}</td>
         <td class="py-sm px-sm">
             <span class="badge badge-{% if sw.source == 'nessus' %}info{% elif sw.source == 'opencti' %}purple{% else %}default{% endif %}">
                 {{ sw.source }}
             </span>
         </td>
         <td class="py-sm px-sm text-right">
-            <button name="Delete Software" class="btn btn-ghost btn-sm text-danger"
+            <button name="Delete Software" type="button" class="rm-x" title="Remove" aria-label="Remove"
                     hx-delete="/api/inventory/software/{{ sw.id }}?system_id={{ system_id }}"
-                    hx-confirm="Remove '{{ sw.name }}'?"
+                    data-confirm-title="Remove software" data-confirm-label="Remove" hx-confirm="Remove '{{ sw.name }}'?"
                     hx-target="#software-section"
                     hx-swap="innerHTML">
-                {{ icon('trash-2', '14') }}
+                {{ icon('x', '13') }}
             </button>
         </td>
     </tr>

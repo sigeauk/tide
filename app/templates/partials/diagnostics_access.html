@@ -21,7 +21,7 @@
                         <button name="Revoke Platform Admin" type="button" class="btn btn-secondary btn-sm"
                                 hx-post="/api/diagnostics/access" hx-vals='{"action": "revoke_admin", "username": {{ a.username | tojson }}}'
                                 hx-target="#diag-access" hx-swap="outerHTML" hx-disabled-elt="this"
-                                hx-confirm="Revoke Platform Admin from {{ a.username }}?">Revoke</button>
+                                data-confirm-title="Revoke Platform Admin" data-confirm-label="Revoke" hx-confirm="Revoke Platform Admin from {{ a.username }}?">Revoke</button>
                         {% endif %}
                     </td>
                 </tr>
@@ -44,7 +44,7 @@
                                 hx-post="/api/diagnostics/access"
                                 hx-vals='{"action": "revoke_support", "username": {{ s.username | tojson }}, "client": {{ s.client_id | tojson }}}'
                                 hx-target="#diag-access" hx-swap="outerHTML" hx-disabled-elt="this"
-                                hx-confirm="Revoke Support on {{ s.client }} from {{ s.username }}?">Revoke</button>
+                                data-confirm-title="Revoke Support" data-confirm-label="Revoke" hx-confirm="Revoke Support on {{ s.client }} from {{ s.username }}?">Revoke</button>
                     </td>
                 </tr>
                 {% endfor %}

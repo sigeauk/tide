@@ -95,25 +95,38 @@ Everything TIDE holds for the client is deleted, for good: its rules as TIDE has
 
 A **destination** is one space of one SIEM, linked to the client with a name and colour of your choosing (for example *DM3-Prod*). TIDE reads the client's rules from its destinations, and a system counts the rules at the destinations you choose for it.
 
-1. On the client's page, under **Integrations**, open the **⋮** on **Linked SIEMs** and choose **Manage SIEMs**.
-2. Under **Add SIEM**, pick the SIEM, **Name** the destination, and give the Kibana **space** ID (blank for Kibana's default space). The space ID is the space's real ID in Kibana, not the name. For a Wazuh SIEM, give one of its agent groups instead, picked from the ones the manager has (blank, or `*`, for every agent): the client sees only those agents. Two clients can share one Wazuh manager this way, each with its own group.
+1. On the client's page, under **Integrations**, click **Add SIEM** on **Linked SIEMs**.
+2. Pick the **SIEM**, name the destination, and give the Kibana **space** ID (blank for Kibana's default space). The space ID is the space's real ID in Kibana, not the name. For a Wazuh SIEM, give one of its agent groups instead, picked from the ones the manager has (blank, or `*`, for every agent): the client sees only those agents. Two clients can share one Wazuh manager this way, each with its own group.
 3. Optionally set a **Default index pattern**, which a rule created there starts with, and which **Use the default index** puts in place of a deployed or edited rule's own (Elastic only). Without one, a new rule starts with the index patterns the space searches by default in Kibana.
-4. Click **Link SIEM**. Link as many spaces of as many SIEMs as the client uses.
+4. Click **Add SIEM**. Add as many spaces of as many SIEMs as the client uses.
 
-**Edit**, in the **⋮** beside a destination, changes its **Name**, **Default index** and **Card colour** (the colour on its rules' cards and tags). **Match its colour in Kibana** gives it its space's colour in Kibana, read when you save and again at every sync; picking a colour makes it your own instead. It is ticked when you link a destination, and on the space a simulation links for itself. A space with no colour set in Kibana gets the one Kibana draws it in, worked out from the space's name as Kibana does. Renaming a destination never touches its rules, scores or validation. A Wazuh destination has **Include every Wazuh rule** in place of a default index: off, it holds the rules with an ATT&CK technique and your own; on, every rule Wazuh has (thousands more), from the next sync.
+**Edit**, in the **⋮** beside a destination, opens a dialog to change its **Name**, **Default index** and **Card colour** (the colour on its rules' cards and tags). **Match its colour in Kibana** gives it its space's colour in Kibana, read when you save and again at every sync; picking a colour makes it your own instead. It is ticked when you link a destination, and on the space a simulation links for itself. A space with no colour set in Kibana gets the one Kibana draws it in, worked out from the space's name as Kibana does. Renaming a destination never touches its rules, scores or validation. A Wazuh destination has **Include every Wazuh rule** in place of a default index: off, it holds the rules with an ATT&CK technique and your own; on, every rule Wazuh has (thousands more), from the next sync.
+
+**Remove**, in the same **⋮**, takes that one destination off the client: its rules leave this client's TIDE, and nothing changes in Kibana or Wazuh. The SIEM's other spaces linked to the client stay, and adding the destination again brings its rules back at the next sync.
 
 ## Assign users and roles
 
-1. On the client's page, under **Users**, open the **⋮** on **Assigned users** and choose **Manage users**.
-2. Pick a user and tick their **Roles on this client**, then **Assign user**.
+1. On the client's page, under **Users**, click **Add users** on **Assigned users**.
+2. Tick everyone to add. The box above the list searches it by username, name or email.
+3. Tick their **Roles on this client**, then **Add users**. Everyone ticked gets those roles; someone already on the client keeps the roles they have.
 
-**Assigned users** lists each user's roles on the client. To change them, open the user's **⋮**, choose **Edit roles**, tick the roles they should have and **Save**. **Remove from client**, in the same **⋮**, takes them off the client.
+An admin of the client who isn't a super admin types the usernames instead, one to a line or with commas between, as TIDE doesn't list other clients' people to them.
+
+**Assigned users** lists each user's roles on the client. To change them, open the user's **⋮**, choose **Edit roles**, tick the roles they should have and **Save**. **Remove**, in the same **⋮**, takes them off the client: their account, and their roles on other clients, stay as they are.
 
 To see or change every client someone is on, open **Settings → Management → Tenants & users → Users**, the person's **⋮**, then **Clients**: tick their clients and **Save**.
 
-A user can hold several roles on a client, and different roles on different clients. What each role can open and change is set in the client's **Role Templates** (see [Choose what each role can do](#choose-what-each-role-can-do)). Users themselves are created under **Tenants & Users → Users**, or by single sign-on.
+A user can hold several roles on a client, and different roles on different clients. What each role can open and change is set in the client's **Role Templates** (see [Choose what each role can do](#choose-what-each-role-can-do)).
 
-Someone who signs in with Keycloak gets their start from its **Role mapping** (see [Give roles from Keycloak groups](CONFIGURATION.md#give-roles-from-keycloak-groups)); after that they are added and their roles set here, as anyone else's. In **Manage users**, picking them ticks their starting role, and their **SSO** badge in **Source** shows it on hover.
+Someone who signs in with Keycloak gets their start from its **Role mapping** (see [Give roles from Keycloak groups](CONFIGURATION.md#give-roles-from-keycloak-groups)); after that they are added and their roles set here, as anyone else's. In **Add users**, their starting role is shown beside their name (*Keycloak: Analyst*), and their **SSO** badge in **Source** shows it on hover.
+
+### Create users, and add several at once
+
+**Settings → Management → Tenants & users → Users** lists every account. **Add user** makes a TIDE account: give it a **Username** and a **Password** (and an **Email** and **Full name** if you like), then add the person to a client. When they sign in, TIDE opens a client they hold a role on. People who sign in with Keycloak get their account at their first sign-in.
+
+Each row has a tick, and the tick in the table's heading takes every row. Ticking anyone brings up a bar with **Clear**, which unticks them, and **Add to client…**: choose the **Client** and the **Roles on this client**, then **Add to client**. Everyone ticked is added with those roles; someone already on that client keeps the roles they have.
+
+An admin of some clients sees their own clients and people here, and adds only to those.
 
 ## Choose what each role can do
 
@@ -178,7 +191,7 @@ What people record in TIDE with **Record outcome…** counts only for a rule wit
 
 ## Connect threat feeds
 
-- **Linked CTI Connectors**, under **Integrations** on the client's page: **⋮** → **Manage connectors**, then pick an OpenCTI connector set up under **Integrations** and add it. **Sync threats** (Threat Landscape's **⋮** menu) then brings in its intrusion sets.
+- **Linked CTI Connectors**, under **Integrations** on the client's page: click **Add connector**, pick an OpenCTI connector set up under **Integrations**, then **Add connector**. **Sync threats** (Threat Landscape's **⋮** menu) then brings in its intrusion sets. **Remove**, in a connector's **⋮**, takes it off the client: the next **Sync threats** no longer reads it, and the connector itself stays under **Integrations**.
 
 ## Link GitLab projects
 
@@ -187,10 +200,10 @@ Who can: the client's Admins, once a Platform Admin has added the GitLab under *
 A client links the GitLab projects TIDE should use: one to back up its rules to, and any number to raise issues in, for example one for engineers and one for analysts. One project can do both. Each project has its own access token, so TIDE reaches only the projects you link. Issues are raised from Rule Monitoring's **Raise issue** (see [Rule Monitoring](RULES.md)); rules are backed up as below.
 
 1. In the project, make a project access token (**Settings → Access tokens**) with the `api` scope. Give it the **Developer** role for rule backup (**Maintainer** if the branch is protected), or **Planner** or above for issues only. Keep the project private: a backup holds every rule's logic.
-2. On the client's page, under **Integrations**, open the **⋮** on **GitLab Projects** and choose **Manage projects**. Choose the GitLab, tick what it's for under **Use it for** (**Rule backup**, **Issues** or both), then enter its path (as in its address, `group/project`), an optional name, and the token. For rule backup, also the branch (`main` unless you choose another), optionally a folder in it, and under **Back up** the destinations to back up (all of them unless you untick some).
-3. Click **Link and test**. TIDE tests the project the way it will use it and says whether it's ready, or what to fix: a token GitLab doesn't accept, a project the token can't see, a role too low, a protected branch it can't push to, issues turned off, a project that isn't private, or a token that expires within 14 days.
+2. On the client's page, under **Integrations**, click **Add project** on **GitLab Projects**. Choose the GitLab, tick what it's for under **Use it for** (**Rule backup**, **Issues** or both), then enter its path (as in its address, `group/project`), an optional name, and the token. For rule backup, also the branch (`main` unless you choose another), optionally a folder in it, and under **Back up** the destinations to back up (all of them unless you untick some).
+3. Click **Add and test**. TIDE tests the project the way it will use it and says whether it's ready, or what to fix: a token GitLab doesn't accept, a project the token can't see, a role too low, a protected branch it can't push to, issues turned off, a project that isn't private, or a token that expires within 14 days.
 
-Each project's **⋮** has **Test**, which tests it again, and **Edit**, which changes what it's for, its name and its token and, for rule backup, its branch, folder and destinations. TIDE never shows a token again; leave the token blank to keep it. **Settings → Diagnostics** lists projects that failed their last test or whose token is about to expire.
+Each project's **⋮** has **Test**, which tests it again, **Edit**, which changes what it's for, its name and its token and, for rule backup, its branch, folder and destinations, and **Remove**, which stops TIDE using it and changes nothing in GitLab. TIDE never shows a token again; leave the token blank to keep it. **Settings → Diagnostics** lists projects that failed their last test or whose token is about to expire.
 
 When a project needs attention, a <tide-icon name="triangle-alert" size="14"></tide-icon> sits beside its **⋮**: amber when it can still be used, red when it can't or its last backup failed. Click it to read why, in full: what its last test found, why its last backup failed, or what that backup left as it was.
 
@@ -207,8 +220,12 @@ Kibana holds the rules; the backup project holds their copy. After each sync, TI
 
 ## Move systems and baselines between clients
 
-- **Systems → ⋮ → Manage systems** lists the client's systems. **Move from another client** brings a system here with **Move here**, and each system can be moved to another client. A system takes its baselines, devices and history with it. You need Admin on both clients.
-- **Baselines → ⋮ → Manage baselines** lists the client's baseline templates, and **Clone from another client** copies one here.
+On the client's page, under **Systems & baselines**:
+
+- **Systems** lists the client's systems. **Add system** brings one here from another client: pick the client under **Move from client**, then the system, then **Move here**. To send one away, open its **⋮** and choose **Move to another client…**; **Open**, in the same **⋮**, opens its page. A system takes its baselines, devices and history with it. You need Admin on both clients.
+- **Baselines** lists the client's baseline templates; a template's name, or **Open** in its **⋮**, opens it. **Add baseline** copies one from another client: pick the client under **Clone from client**, then the baseline, then **Clone baseline**. The other client keeps its own, and the copy keeps the name (with *(clone)* added only when this client already has a template of that name). **Delete template**, in a template's **⋮**, deletes it and its techniques from this client; systems it was applied to keep their own copy.
+
+New systems and templates are made on the **Systems** and **Baselines** pages of the client they belong to, and a system is deleted on its own page.
 
 ## Shared settings
 

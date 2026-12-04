@@ -1,0 +1,42 @@
+{#
+  Profile → API key management › the keys this person may see and revoke (api.settings.list_api_keys).
+  A ⋮ on each row holds Revoke, as a user's row does in Management → Users.
+  Context: keys (label, key_hash, created_at, last_used_at, owner: its owner's username, none for a key
+  made before keys had owners), show_owner (an admin, who sees other people's keys too).
+#}
+{% from "macros/icons.html" import icon %}
+{% from "macros/menu.html" import more_button %}
+{% if keys %}
+<table class="mapping-table">
+    <thead><tr>
+        <th>Label</th><th>Key ID</th><th>Created</th><th>Last used</th>{% if show_owner %}<th>Owner</th>{% endif %}
+        <th class="mgmt-users__more"><span class="sr-only">Actions</span></th>
+    </tr></thead>
+    <tbody>
+    {% for k in keys %}
+    <tr>
+        <td>{{ k.label or '' }}</td>
+        <td class="mono fs-md">{{ k.key_hash[:12] }}…</td>
+        <td>{{ ((k.created_at | string)[:19] if k.created_at else '') | or_dash }}</td>
+        <td>{{ (k.last_used_at | string)[:19] if k.last_used_at else 'Never' }}</td>
+        {% if show_owner %}<td>{{ k.owner or 'No owner' }}</td>{% endif %}
+        <td class="mgmt-users__more">
+            <div class="rh-more" data-more>
+                {{ more_button('API key actions', attrs='name="API Key Actions"') }}
+                <div class="rh-more__menu" role="menu" hidden>
+                    <button name="Revoke" type="button" role="menuitem" class="rh-more__item rh-more__item--danger"
+                            hx-delete="/api/settings/api-keys/{{ k.key_hash }}" hx-target="#api-key-list" hx-swap="innerHTML"
+                            data-confirm-title="Revoke API key" data-confirm-label="Revoke"
+                            hx-confirm="Revoke the API key {{ k.label or 'Untitled key' }}? Anything that uses it stops working straight away.">
+                        {{ icon('trash-2', '15') }}<span>Revoke</span>
+                    </button>
+                </div>
+            </div>
+        </td>
+    </tr>
+    {% endfor %}
+    </tbody>
+</table>
+{% else %}
+<p class="rm-empty">No API keys yet.</p>
+{% endif %}

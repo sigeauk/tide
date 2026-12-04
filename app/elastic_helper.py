@@ -1435,21 +1435,26 @@ def make_field_caps_fetcher(session, base_url, es_direct_url=None):
     return lambda pattern: fetch_field_caps(session, base_url, pattern, es_direct_url)
 
 
-NEWEST_BATCH = 100      # searches per _msearch request
+NEWEST_BATCH = 25       # searches per _msearch request: a request that times out loses no more than these
+SEARCH_TIMEOUT = "30s"  # Elasticsearch stops each search after this and answers it timed out (best effort);
+                        # the request's own 120 s read timeout stays as the backstop
+TIMED_OUT = f"Elasticsearch stopped the search after {SEARCH_TIMEOUT} (timed out)"
 
 
 def _msearch(session, base_url, es_direct_url, searches, answer):
     """Run ``searches`` (``(index pattern, body)``) as ``_msearch`` requests of ``NEWEST_BATCH``, through
     Kibana's console proxy or straight to Elasticsearch, and give each search's answer through
     ``answer`` (an answer dict -> its result), in order. An index pattern matching no index is
-    allowed; a request that fails is ``("error", why)`` for each of its searches."""
+    allowed; a request that fails is ``("error", why)`` for each of its searches. Each search carries
+    ``SEARCH_TIMEOUT``, so on a busy cluster a slow search answers timed out (``timed_out``, which each
+    ``answer`` judges) rather than holding up the rest of its request until the read times out."""
     out = []
     for at in range(0, len(searches), NEWEST_BATCH):
         part = searches[at:at + NEWEST_BATCH]
         lines = []
         for pattern, body in part:
             lines.append(json.dumps({"index": pattern, "ignore_unavailable": True, "allow_no_indices": True}))
-            lines.append(json.dumps(body))
+            lines.append(json.dumps({"timeout": SEARCH_TIMEOUT, **body}))
         data = ("\n".join(lines) + "\n").encode()
         headers = {"Content-Type": "application/x-ndjson"}
         try:
@@ -1501,7 +1506,10 @@ def make_index_exists_fetcher(session, base_url, es_direct_url=None):
 
 
 def _newest_answer(answer: dict):
-    """One _msearch answer (``fetch_newest_events``) with results, as (status, value)."""
+    """One _msearch answer (``fetch_newest_events``) with results, as (status, value). One that timed out
+    may have missed the newest event: an error, so the pattern keeps its last answer and is asked again."""
+    if answer.get("timed_out"):
+        return "error", TIMED_OUT
     hits = (answer.get("hits") or {}).get("hits") or []
     value = (hits[0].get("sort") or [None])[0] if hits else None
     if value is None:
@@ -1574,21 +1582,30 @@ def fetch_newest_events(session, base_url, items, es_direct_url=None):
     device with a wrong clock doesn't hide a source that has stopped. Used by Rule Monitoring's
     newest-event check (``app.services.data_freshness``).
 
-    Asked once for each data stream, alias or index the patterns cover (``_resolve_targets``), not once
-    per pattern: patterns that overlap (logs-*, logs-endpoint.*, logs-windows.*) made Elasticsearch search
+    Asked once for each data stream, alias or index the patterns cover (``_per_target``), not once per
+    pattern: patterns that overlap (logs-*, logs-endpoint.*, logs-windows.*) made Elasticsearch search
     the same shards again for each, and on a busy cluster every shard asked costs. A pattern's answer is
-    the newest of what it covers (``_newest_of``), as a search on it would find. ``_msearch``, one per
-    ``NEWEST_BATCH`` searches."""
-    items = list(items)
+    the newest of what it covers (``_newest_of``), as a search on it would find."""
+    return _per_target(session, base_url, es_direct_url, items, _newest_search, _newest_answer, _newest_of)
+
+
+def _per_target(session, base_url, es_direct_url, items, search, answer, combine) -> list:
+    """Ask about ``items`` (tuples starting with an index pattern) once for each data stream, alias or
+    index the patterns cover (``_resolve_targets``), whichever patterns cover it, and answer each item
+    from those of what its pattern covers (``combine``). A pattern Elasticsearch can't resolve is
+    searched itself, as it always was. ``search(*rest)`` is the search body for an item's other values,
+    ``answer`` reads one search's answer; ``_msearch``, one per ``NEWEST_BATCH`` searches."""
+    items = [tuple(i) for i in items]
     if not items:
         return []
-    covers = _resolve_targets(session, base_url, es_direct_url, [p for p, _f in items])
+    covers = _resolve_targets(session, base_url, es_direct_url, [i[0] for i in items])
     asked = list(dict.fromkeys(  # in the patterns' order, so one searched itself is asked as it always was
-        target for p, f in items for target in ([(p, f)] if covers.get(p) is None else [(t, f) for t in covers[p]])))
-    answers = dict(zip(asked, _msearch(session, base_url, es_direct_url, [(t, _newest_search(f)) for t, f in asked],
-                                       _newest_answer)))
-    return [answers[(p, f)] if covers.get(p) is None else _newest_of([answers[(t, f)] for t in covers[p]])
-            for p, f in items]
+        target for i in items
+        for target in ([i] if covers.get(i[0]) is None else [(t, *i[1:]) for t in covers[i[0]]])))
+    answers = dict(zip(asked, _msearch(session, base_url, es_direct_url, [(t[0], search(*t[1:])) for t in asked],
+                                       answer)))
+    return [answers[i] if covers.get(i[0]) is None else combine([answers[(t, *i[1:])] for t in covers[i[0]]])
+            for i in items]
 
 
 def make_newest_events_fetcher(session, base_url, es_direct_url=None):
@@ -1599,17 +1616,40 @@ def make_newest_events_fetcher(session, base_url, es_direct_url=None):
 FIELD_DATA_DAYS = 7     # how far back an event with a value in a field counts (Rule Monitoring, #72)
 
 
+def _field_data_search(ts: str, field: str) -> dict:
+    return {"size": 0, "terminate_after": 1, "track_total_hits": True,
+            "query": {"bool": {"filter": [{"range": {ts: {"gte": f"now-{FIELD_DATA_DAYS}d", "lte": "now+5m"}}},
+                                          {"exists": {"field": field}}]}}}
+
+
+def _field_data_answer(answer: dict) -> tuple:
+    """Has data once any event was found, timed out or not; none found in a search that timed out is an
+    error, not empty."""
+    if int(((answer.get("hits") or {}).get("total") or {}).get("value") or 0):
+        return "has_data", None
+    return ("error", TIMED_OUT) if answer.get("timed_out") else ("empty", None)
+
+
+def _field_data_of(answers: list) -> tuple:
+    """A pattern's answer from those of what it covers, as a search on the pattern finds it: has data
+    if any of them has; else an error, if one failed; else empty, where it has indexes; else no index."""
+    if any(status == "has_data" for status, _v in answers):
+        return "has_data", None
+    failed = next((a for a in answers if a[0] == "error"), None)
+    if failed:
+        return failed
+    return ("empty", None) if any(status == "empty" for status, _v in answers) else ("no_indices", None)
+
+
 def fetch_field_data(session, base_url, items, es_direct_url=None):
     """Whether any event of the last ``FIELD_DATA_DAYS`` has a value in each ``(index pattern, timestamp
     field, field)`` of ``items``, in order: ``("has_data", None)``, ``("empty", None)``, ``("no_indices",
     None)`` or ``("error", message)``. Each search stops at the first such event on each shard, and one
     for a field no event has a value in is answered from the field's index alone, so it stays cheap on
-    large data. Used by Rule Monitoring's fields-with-no-data check (``data_freshness.FieldData``)."""
-    return _msearch(session, base_url, es_direct_url, [(pattern, {
-        "size": 0, "terminate_after": 1, "track_total_hits": True,
-        "query": {"bool": {"filter": [{"range": {ts: {"gte": f"now-{FIELD_DATA_DAYS}d", "lte": "now+5m"}}},
-                                      {"exists": {"field": field}}]}}}) for pattern, ts, field in items],
-        lambda a: ("has_data" if int(((a.get("hits") or {}).get("total") or {}).get("value") or 0) else "empty", None))
+    large data. Asked once for each data stream, alias or index the patterns cover, as the newest events
+    are (``_per_target``): overlapping patterns searched the same shards again for every field. Used by
+    Rule Monitoring's fields-with-no-data check (``data_freshness.FieldData``)."""
+    return _per_target(session, base_url, es_direct_url, items, _field_data_search, _field_data_answer, _field_data_of)
 
 
 def make_field_data_fetcher(session, base_url, es_direct_url=None):
@@ -1624,6 +1664,8 @@ _DELAY_SCRIPT = ("if (doc.containsKey('event.ingested') && doc.containsKey('@tim
 
 
 def _delay_answer(answer: dict):
+    if answer.get("timed_out"):            # measured on part of the sample only
+        return "error", TIMED_OUT
     sample = (answer.get("aggregations") or {}).get("sample") or {}
     count = int((sample.get("n") or {}).get("value") or 0)
     p95 = ((sample.get("delay") or {}).get("values") or {}).get("95.0")

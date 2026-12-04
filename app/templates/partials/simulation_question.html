@@ -30,7 +30,7 @@
         {% if q.hints and mine.hints | length < q.hints | length %}
         <button name="Hint" type="button" class="btn btn-secondary" hx-post="/api/simulation/{{ sim.id }}/hint"
                 hx-include="closest form" hx-target="#sim-q-{{ sim.id }}-{{ q.scenario }}-{{ q.n }}" hx-swap="outerHTML"
-                hx-confirm="Take a hint? It costs {{ q.hint_cost() }} points, whether you answer it or not.">
+                data-confirm-title="Take a hint" data-confirm-label="Take hint" hx-confirm="Take a hint? It costs {{ q.hint_cost() }} points, whether you answer it or not.">
             {{ icon('lightbulb', '15') }} Hint
         </button>
         {% endif %}

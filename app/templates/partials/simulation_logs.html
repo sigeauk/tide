@@ -16,7 +16,7 @@
             <div class="bulk-progress"><div class="bulk-progress__fill" style="--pct: {{ r.pct or 0 }}%"></div></div>
             {% if can_run %}
             <button name="Stop Replay" type="button" class="btn btn-secondary btn-sm" hx-post="/api/simulations/{{ s.id }}/replays/{{ r.n }}/stop"
-                    hx-target="#sim-detail" hx-swap="innerHTML" hx-confirm="Stop this replay? What it has sent stays.">{{ icon('pause', '14') }} Stop</button>
+                    hx-target="#sim-detail" hx-swap="innerHTML" data-confirm-title="Stop replay" data-confirm-label="Stop" hx-confirm="Stop this replay? What it has sent stays.">{{ icon('pause', '14') }} Stop</button>
             {% endif %}
         </div>
     {% else %}

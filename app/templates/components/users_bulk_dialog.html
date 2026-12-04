@@ -1,0 +1,53 @@
+{#
+  Settings → Management → Users › the bulk bar's Add to client…
+  (api.management.users_bulk_dialog): everyone ticked goes on one client with the roles chosen. The
+  answer redraws Users and closes this.
+  Context: targets (the users ticked that this admin may see), shown
+  (the first usernames) and more (how many besides), clients (those the admin may put people on),
+  all_roles, checked, may_support and client (for the role boxes, partials/client_assign_roles.html).
+#}
+{% from "macros/icons.html" import icon %}
+{% from "macros/modal.html" import close_button %}
+<div name="Users Bulk Dialog" class="modal-overlay" data-click="backdrop.remove">
+    <div class="modal-content modal-md" data-stop-click role="dialog" aria-modal="true" aria-labelledby="users-bulk-title">
+        <div class="modal-header">
+            <h3 class="modal-title" id="users-bulk-title">Add to client</h3>
+            {{ close_button('name="Close Modal" data-click="modal.remove"', 'Cancel') }}
+        </div>
+        {% if not targets %}
+        <p class="rm-empty">None of the users ticked is one you can add.</p>
+        <div class="modal-actions">
+            <button name="Close Modal" type="button" class="btn btn-secondary" data-click="modal.remove">Close</button>
+        </div>
+        {% elif not clients %}
+        <p class="rm-empty">No client you can add people to.</p>
+        <div class="modal-actions">
+            <button name="Close Modal" type="button" class="btn btn-secondary" data-click="modal.remove">Close</button>
+        </div>
+        {% else %}
+        <form name="Submit Users Bulk" hx-post="/api/management/users/bulk/add-to-client"
+              hx-target="#management-content" hx-swap="innerHTML" class="stack gap-ms">
+            {% for t in targets %}<input type="hidden" name="user_id" value="{{ t.id }}">{% endfor %}
+            <p class="rule-help" data-bulk-who>{{ targets | length }} user{{ '' if targets | length == 1 else 's' }}: {{ shown | join(', ') }}{% if more %} and {{ more }} more{% endif %}</p>
+            <div>
+                <label class="form-label" for="users-bulk-client">Client</label>
+                <select id="users-bulk-client" name="client_id" class="form-input" required>
+                    <option value="" disabled selected>Select a client&hellip;</option>
+                    {% for c in clients %}
+                    <option value="{{ c.id }}">{{ c.name }}</option>
+                    {% endfor %}
+                </select>
+            </div>
+            <div>
+                <span class="form-label">Roles on this client</span>
+                {% include "partials/client_assign_roles.html" %}
+                <p class="form-hint">Everyone added gets these roles. Someone already on the client keeps the roles they have.</p>
+            </div>
+            <div class="modal-actions">
+                <button name="Cancel" type="button" class="btn btn-secondary" data-click="modal.remove">Cancel</button>
+                <button name="Add" type="submit" class="btn btn-primary">{{ icon('user-plus', '15') }} Add to client</button>
+            </div>
+        </form>
+        {% endif %}
+    </div>
+</div>

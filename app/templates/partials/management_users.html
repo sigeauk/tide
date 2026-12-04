@@ -1,0 +1,142 @@
+{#
+  Settings → Management → Users (api.management._render_users_tab): the accounts this admin may see.
+  A tick on each row, and the bulk bar Rule Health uses while any is ticked: Add to client…, Add to
+  simulation… (components/users_bulk_dialog.html, pages/management.js). Add user opens a dialog; a
+  user's ⋮ has Clients, then Reset password and Delete for a user this admin may manage.
+  Context: users (each with _source: how they sign in, as HTML; _client_ids; _manage: this admin may
+  reset, deactivate or delete them), show_super (a super admin is looking: the Platform Admin
+  column), self_id, no_manage_title (why a user can't be changed).
+#}
+{% from "macros/icons.html" import icon %}
+{% from "macros/modal.html" import close_button, empty_state %}
+{% from "macros/menu.html" import more_button %}
+<div class="mgmt-tab-head">
+    <span class="text-secondary">{{ users | length }} user{{ '' if users | length == 1 else 's' }}</span>
+    <button name="Add User" type="button" class="btn btn-primary" data-click="el.show" data-target="mgmt-add-user-modal">
+        {{ icon('plus', '16') }} Add user
+    </button>
+</div>
+
+{% if users %}
+<div id="users-bulk-bar" class="bulk-bar" hidden>
+    <span class="bulk-bar__count" id="users-bulk-count" aria-live="polite">0 selected</span>
+    <button name="Clear Selection" type="button" class="btn btn-secondary btn-sm" data-click="mgmtUsers.clear">Clear</button>
+    <span class="bulk-bar__actions" role="group" aria-label="Bulk actions">
+        <button name="Bulk Add To Client" type="button" class="btn btn-primary btn-sm" data-click="mgmtUsers.bulk"
+                title="Add everyone ticked to a client, with the roles you choose">{{ icon('user-plus', '14') }} Add to client&hellip;</button>
+    </span>
+</div>
+<table class="mapping-table">
+    <thead><tr>
+        <th class="rt-check"><label class="bulk-check" title="Select every user">
+            <input type="checkbox" id="users-bulk-all" aria-label="Select every user" data-change="mgmtUsers.all"></label></th>
+        <th>Username</th><th>Email</th><th>Source</th>
+        <th>Active</th>{% if show_super %}<th>Platform Admin</th>{% endif %}<th>Last login</th>
+        <th class="mgmt-users__more"><span class="sr-only">Actions</span></th>
+    </tr></thead>
+    <tbody>
+    {% for u in users %}
+    {% set is_self = u.id == self_id %}
+        <tr id="user-row-{{ u.id }}" data-username="{{ u.username }}">
+            <td class="rt-check"><label class="bulk-check" title="Select this user">
+                <input type="checkbox" data-user-tick value="{{ u.id }}" aria-label="Select {{ u.username }}" data-change="mgmtUsers.tick"></label></td>
+            <td>{{ u.username }}</td>
+            <td>{{ u.email | or_dash }}</td>
+            <td>{{ u._source | safe }}</td>
+            <td{% if not u._manage %} title="{{ no_manage_title }}"{% endif %}>
+                <label class="toggle-switch toggle-sm">
+                    <input type="checkbox"{% if u.is_active %} checked{% endif %}{% if not u._manage %} disabled{% endif %}
+                           aria-label="{{ u.username }} can sign in"
+                           hx-post="/api/management/users/{{ u.id }}/toggle-active"
+                           hx-target="#management-content" hx-swap="innerHTML" hx-trigger="change">
+                    <span class="toggle-slider"></span>
+                </label>
+            </td>
+            {% if show_super %}
+            {# Not their own: a super admin can't lock themselves out (the route refuses it too). #}
+            <td title="{{ 'You cannot change your own platform-admin flag' if is_self else 'Grant or revoke platform-admin (cross-tenant)' }}">
+                <label class="toggle-switch toggle-sm">
+                    <input type="checkbox"{% if u.is_superadmin %} checked{% endif %}{% if is_self %} disabled{% endif %}
+                           aria-label="{{ u.username }} is a Platform Admin"
+                           hx-post="/api/management/users/{{ u.id }}/superadmin"
+                           hx-target="#management-content" hx-swap="innerHTML" hx-trigger="change"
+                           data-confirm-title="{{ 'Revoke' if u.is_superadmin else 'Grant' }} Platform Admin" data-confirm-label="{{ 'Revoke' if u.is_superadmin else 'Grant' }}" hx-confirm="{{ 'Revoke Platform Admin from' if u.is_superadmin else 'Grant Platform Admin to' }} {{ u.username }}?">
+                    <span class="toggle-slider"></span>
+                </label>
+            </td>
+            {% endif %}
+            <td>{{ (u.last_login | string)[:19] if u.last_login else 'Never' }}</td>
+            <td class="mgmt-users__more">
+                <div class="rh-more" data-more>
+                    {{ more_button('User actions', title='Their clients, password, or delete them', attrs='name="User Actions"') }}
+                    <div class="rh-more__menu" role="menu" hidden>
+                        <button name="Clients" type="button" role="menuitem" class="rh-more__item"
+                                hx-get="/api/management/users/{{ u.id }}/clients" hx-target="#modal-container" hx-swap="innerHTML">
+                            {{ icon('users', '15') }}<span>Clients ({{ (u._client_ids or []) | length }})</span>
+                        </button>
+                        {% if u._manage and not is_self %}
+                        {# A TIDE account's password: Keycloak holds a single sign-on account's. #}
+                        {% if (u.auth_provider or 'local') | lower == 'local' %}
+                        <div class="rh-more__sep" role="separator"></div>
+                        <button name="Reset password" type="button" role="menuitem" class="rh-more__item"
+                                hx-get="/api/settings/users/{{ u.id }}/reset-password" hx-target="#modal-container" hx-swap="innerHTML">
+                            {{ icon('key', '15') }}<span>Reset password</span>
+                        </button>
+                        {% endif %}
+                        <div class="rh-more__sep" role="separator"></div>
+                        <button name="Delete" type="button" role="menuitem" class="rh-more__item rh-more__item--danger"
+                                hx-delete="/api/management/users/{{ u.id }}" hx-target="#management-content" hx-swap="innerHTML"
+                                data-confirm-title="Delete user" data-confirm-label="Delete"
+                                hx-confirm="Delete user {{ u.username }}?">
+                            {{ icon('trash-2', '15') }}<span>Delete</span>
+                        </button>
+                        {% endif %}
+                    </div>
+                </div>
+            </td>
+        </tr>
+    {% endfor %}
+    </tbody>
+</table>
+{% else %}
+{% call empty_state('users') %}
+    <p>No users yet.</p>
+{% endcall %}
+{% endif %}
+
+<!-- Add user: a TIDE account, put on the active client -->
+<div name="Add User Modal" id="mgmt-add-user-modal" class="modal-overlay" style="display:none;"
+     data-click="backdrop.hide">
+    <div class="modal-content modal-md">
+        <div class="modal-header">
+            <h3 class="modal-title">Add user</h3>
+            {{ close_button('name="Close Modal" data-click="el.hide" data-target="mgmt-add-user-modal"') }}
+        </div>
+        <form name="Submit User" hx-post="/api/management/users" hx-target="#management-content" hx-swap="innerHTML"
+              class="stack gap-ms">
+            <p class="rule-help">A TIDE account, added to the client you are working in. Give them roles on a client's page, under Users.</p>
+            <div>
+                <label class="form-label" for="mgmt-new-username">Username <span class="req">*</span></label>
+                <input type="text" id="mgmt-new-username" name="new_username" class="form-input" required autocomplete="off">
+            </div>
+            <div>
+                <label class="form-label" for="mgmt-new-email">Email</label>
+                <input type="email" id="mgmt-new-email" name="new_email" class="form-input" placeholder="user@example.com">
+            </div>
+            <div>
+                <label class="form-label" for="mgmt-new-full-name">Full name</label>
+                <input type="text" id="mgmt-new-full-name" name="new_full_name" class="form-input">
+            </div>
+            <div>
+                <label class="form-label" for="mgmt-new-password">Password <span class="req">*</span></label>
+                <input type="password" id="mgmt-new-password" name="new_password" class="form-input" required minlength="8" autocomplete="new-password">
+                <span class="form-hint">At least 8 characters.</span>
+            </div>
+            <div class="modal-actions">
+                <button name="Cancel" type="button" class="btn btn-secondary"
+                        data-click="el.hide" data-target="mgmt-add-user-modal">Cancel</button>
+                <button name="Create User" type="submit" class="btn btn-primary">{{ icon('plus', '15') }} Add user</button>
+            </div>
+        </form>
+    </div>
+</div>

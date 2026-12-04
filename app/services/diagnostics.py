@@ -802,6 +802,12 @@ def by_check(results: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
 
 # ── snapshot ─────────────────────────────────────────────────────────────
 
+def _logged_at(rec: dict) -> str:
+    """When a log line was written. Lines written before 7.2.0 name it ``ts``; a log file holds both
+    until it rotates."""
+    return str(rec.get("timestamp") or rec.get("ts") or "")
+
+
 def recent_errors(log_path: Optional[str] = None, limit: int = 10, hours: int = 24,
                   client_ids: Optional[List[str]] = None, contains: str = "") -> Dict[str, Any]:
     """The newest ERROR lines in TIDE's log, each with its error code, and how many there were in the
@@ -828,7 +834,7 @@ def recent_errors(log_path: Optional[str] = None, limit: int = 10, hours: int = 
             if contains and contains not in str(rec.get("msg", "")):
                 continue
             try:
-                at = datetime.strptime(str(rec.get("ts", ""))[:19], "%Y-%m-%dT%H:%M:%S")
+                at = datetime.strptime(_logged_at(rec)[:19], "%Y-%m-%dT%H:%M:%S")
             except ValueError:
                 at = None
             code = str(rec.get("code") or "")
@@ -870,7 +876,7 @@ def recent_lines(contains: str, hours: int = 24, log_path: Optional[str] = None)
             if needle not in raw:
                 continue
             try:
-                at = datetime.strptime(str(json.loads(raw).get("ts", ""))[:19], "%Y-%m-%dT%H:%M:%S")
+                at = datetime.strptime(_logged_at(json.loads(raw))[:19], "%Y-%m-%dT%H:%M:%S")
             except (ValueError, AttributeError):
                 continue
             count += at >= since

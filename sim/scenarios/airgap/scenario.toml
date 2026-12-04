@@ -8,7 +8,7 @@
 title = "TIDE demo: USB, insider and rogue device"   # short, for lists
 date = "12 March 2026"
 environment = "halcyon-marine"            # whose network the logs come from (made up)
-source = "Events made for the demo (test/sim_airgap_events.py): no noise, only the attack's"
+source = "Events made for the demo: no noise, only the attack's"
 licence = "CC0-1.0"
 
 # The attack, in original time (UTC): a contractor's USB stick on ENG-WS07, a DLL run from it, a look round,

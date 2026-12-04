@@ -77,6 +77,6 @@
             {{ icon('circle-check', '12') }}
             {% if val_status == 'valid' %}Validated{% elif val_status == 'amber' %}Validation due{% elif val_status == 'expired' %}Validation expired{% else %}Never validated{% endif %}
         </span>
-        <span class="rc-foot__author" title="Author: {{ rule.author | default('-') }}">{{ icon('user', '12') }} {{ rule.author | default('-') }}</span>
+        <span class="rc-foot__author" title="{{ 'Author: ' ~ rule.author if rule.author not in (none, '', '-') else 'No author' }}">{{ icon('user', '12') }} {{ rule.author | or_dash }}</span>
     </div>
 </div>

@@ -81,5 +81,5 @@
     <div class="metric-tip" role="tooltip">Causes fixed in the last 14 days, counted as Things to fix are, and beneath, the rules they were on. Show → Resolved recently lists them.</div>
 {% endcall %}
 
-{% set last_sync = {"at": m.last_synced, "stale": m.stale, "days": stale_days} %}
+{% set last_sync = {"at": m.last_synced, "stale": m.stale, "days": stale_days, "checks": true, "checked": m.last_checked} %}
 {% include "partials/last_synced_card.html" %}

@@ -89,11 +89,11 @@
         <div class="mt-sm flex justify-end">
                 <button name="Delete Hosts" class="btn btn-danger btn-sm"
                         hx-delete="/api/inventory/hosts/{{ h.id }}?system_id={{ system_id }}"
-                        hx-confirm="Delete device '{{ h.name }}' and all its packages?"
+                        data-confirm-title="Delete device" data-confirm-label="Delete" hx-confirm="Delete device '{{ h.name }}' and all its packages?"
                         hx-target="#hosts-section"
                         hx-swap="innerHTML"
                        >
-                    {{ icon('trash-2', '11') }}
+                    {{ icon('trash-2', '14') }} Delete device
                 </button>
         </div>
         {% endif %}

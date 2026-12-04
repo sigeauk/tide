@@ -108,7 +108,7 @@
         <button name="Remove Technique" type="button" role="menuitem" class="rh-more__item rh-more__item--danger"
                 title="Delete this technique from this system's baseline"
                 hx-delete="{{ step_url }}" hx-target="#modal-container" hx-swap="innerHTML" hx-include="unset"
-                hx-confirm="Delete this technique from this system? Its rule mappings and known gap on this system go with it. The template and other systems are not affected.">
+                data-confirm-title="Delete technique" data-confirm-label="Delete" hx-confirm="Delete this technique from this system? Its rule mappings and known gap on this system go with it. The template and other systems are not affected.">
           {{ icon('trash-2', '14') }}<span>Delete technique</span>
         </button>
         {% endcall %}
@@ -151,7 +151,7 @@
             <details class="history-row history-kind-{{ h.kind }}" data-history-row data-kind="{{ h.kind }}"
                      data-user="{{ h.actor or '' }}" data-time="{{ h.created_at.isoformat() if h.created_at else '' }}">
               <summary>
-                <span class="history-time">{{ h.created_at.strftime('%Y-%m-%d %H:%M') if h.created_at else 'N/A' }}</span>
+                <span class="history-time">{{ (h.created_at.strftime('%Y-%m-%d %H:%M') if h.created_at else '') | or_dash }}</span>
                 <span class="history-action-badge">{{ event_labels.get(h.event, h.event) }}</span>
                 <span class="history-user">{{ h.actor or 'not recorded' }}</span>
               </summary>
@@ -348,7 +348,7 @@
                 <div class="rh-more__menu" role="menu" hidden>
                   <button name="Remove Hardening" type="button" role="menuitem" class="rh-more__item rh-more__item--danger"
                           hx-delete="{{ step_url }}/hardening/{{ h.id }}" hx-target="#modal-container" hx-swap="innerHTML" hx-include="unset"
-                          hx-confirm="Remove this hardening check from this technique on this system?">{{ icon('trash-2', '14') }}<span>Remove</span></button>
+                          data-confirm-title="Remove hardening check" data-confirm-label="Remove" hx-confirm="Remove this hardening check from this technique on this system?">{{ icon('trash-2', '14') }}<span>Remove</span></button>
                 </div>
               </div>
             </div>
@@ -474,7 +474,7 @@
                           title="Remove this {{ gap_label | lower }} from the technique"
                           hx-delete="/api/blind-spots/{{ gap.id }}?entity_type=tactic&amp;entity_id={{ step.id }}&amp;system_id={{ system_id }}"
                           hx-target="#modal-container" hx-swap="innerHTML" hx-include="unset"
-                          hx-confirm="Remove this {{ gap_label | lower }} from the technique on this system? Its reason stays in the technique's history.">{{ icon('trash-2', '14') }}<span>Delete</span></button>
+                          data-confirm-title="Remove {{ gap_label | lower }}" data-confirm-label="Remove" hx-confirm="Remove this {{ gap_label | lower }} from the technique on this system? Its reason stays in the technique's history.">{{ icon('trash-2', '14') }}<span>Delete</span></button>
                 </div>
               </div>
             </div>
@@ -545,7 +545,7 @@
                   <button name="Remove Coverage" type="button" role="menuitem" class="rh-more__item rh-more__item--danger"
                           title="Remove this {{ w.kind_label | lower }} from the technique"
                           hx-delete="{{ step_url }}/coverage/{{ w.id }}" hx-target="#modal-container" hx-swap="innerHTML" hx-include="unset"
-                          hx-confirm="Remove {{ w.title }} from this technique on this system?">{{ icon('trash-2', '14') }}<span>Delete</span></button>
+                          data-confirm-title="Remove coverage" data-confirm-label="Remove" hx-confirm="Remove {{ w.title }} from this technique on this system?">{{ icon('trash-2', '14') }}<span>Delete</span></button>
                 </div>
               </div>
             </div>
@@ -571,7 +571,7 @@
                           data-click="step.relink" title="Pick the rule this mapping should point at">{{ icon('link', '14') }}<span>Relink</span></button>
                   <button name="Remove Mapping" type="button" role="menuitem" class="rh-more__item rh-more__item--danger"
                           title="Remove this rule from the technique" hx-delete="{{ unmap_url }}" hx-target="#modal-container"
-                          hx-swap="innerHTML" hx-include="unset" hx-confirm="{{ unmap_confirm }}">{{ icon('trash-2', '14') }}<span>Remove</span></button>
+                          hx-swap="innerHTML" hx-include="unset" data-confirm-title="Remove rule" data-confirm-label="Remove" hx-confirm="{{ unmap_confirm }}">{{ icon('trash-2', '14') }}<span>Remove</span></button>
                 </div>
               </div>
               {% else %}

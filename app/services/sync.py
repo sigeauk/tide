@@ -900,7 +900,7 @@ def _record_space_fetch(db, siem_id: str, space: str, diag: dict) -> None:
 
 
 def run_elastic_sync(client_id: str, force_mapping: bool = False, only_siem_id: str | None = None,
-                     only_space: str | None = None, on_rules=None):
+                     only_space: str | None = None, on_rules=None, checks: bool = True):
     """Per-tenant Elastic detection-rule sync.
 
     ``client_id`` is **required**. Detection rules live in the tenant's own
@@ -938,16 +938,22 @@ def run_elastic_sync(client_id: str, force_mapping: bool = False, only_siem_id: 
     and Rule Tuning: Elasticsearch's data, the alerts, the exception lists, GitLab, Elastic's validator).
     ``on_rules(count)`` is called between the two, for whoever watches the sync (its tracker). It returns
     once both are done, as before.
+
+    ``checks=False`` runs the first stage only (decided 2026-12-04, 7.2.0): Rule Health's Sync, which people
+    press to get a rule made in Kibana into TIDE. The rules are read, mapped, scored and saved, backed up to
+    GitLab, and Rule Monitoring worked out again from what the last checks found; nothing asks Elasticsearch
+    for its data, the alerts, the exception lists, GitLab's issues or Elastic's validator. Run checks
+    (Rule Monitoring, Rule Tuning), the maintenance window and a simulation run both stages.
     """
     from app.services import sync_gate, sync_runs
     with sync_gate.turn(client_id) as waited:
         if waited >= sync_gate.NOTED_S:
             sync_runs.timed("Waiting for another sync of this client", waited * 1000)
-        return _sync_rules(client_id, force_mapping, only_siem_id, only_space, on_rules)
+        return _sync_rules(client_id, force_mapping, only_siem_id, only_space, on_rules, checks)
 
 
 def _sync_rules(client_id: str, force_mapping: bool = False, only_siem_id: str | None = None,
-                only_space: str | None = None, on_rules=None):
+                only_space: str | None = None, on_rules=None, checks: bool = True):
     """``run_elastic_sync``'s work, once it is this sync's turn."""
     if not client_id:
         raise ValueError(
@@ -1458,14 +1464,16 @@ def _sync_rules(client_id: str, force_mapping: bool = False, only_siem_id: str |
                 # the alerts, the exception lists, GitLab and Elastic's validator. Still this one run.
                 _rules_ms = (_time.perf_counter() - _t_start) * 1000
                 logger.info(f"[perf] Rules up to date in {_rules_ms:.0f}ms; checking them")
-                sync_runs.timed("Rules up to date", _rules_ms, f"{count} rules; the checks follow")
+                sync_runs.timed("Rules up to date", _rules_ms, f"{count} rules; the checks follow" if checks else f"{count} rules")
                 if on_rules is not None:
                     try:
                         on_rules(count)
                     except Exception:  # noqa: BLE001 - only what the person watching is told
                         logger.warning("Could not say the rules are up to date", exc_info=True)
-                for checking in to_check:
-                    _check_siem(db, client_id, checking, reads)
+                if checks:
+                    with sync_runs.checking():
+                        for checking in to_check:
+                            _check_siem(db, client_id, checking, reads)
 
                 # The client's GitLab backup project, for the destinations this sync covered: before
                 # Rule Monitoring's refresh, so a backup file put back to Kibana's version shows now.
@@ -1483,29 +1491,31 @@ def _sync_rules(client_id: str, force_mapping: bool = False, only_siem_id: str |
                         logger.error(f"GitLab backup failed for client {client_label(client_id)}: {_backup_exc}")
                         sync_runs.step_failed("Backing up rules to GitLab", _backup_exc)
 
-                # The GitLab issues raised from Rule Monitoring and still shown there: their state now.
-                # Quiet when GitLab doesn't answer; they keep what TIDE had.
-                with sync_runs.step("GitLab issues"):
-                    try:
-                        from app.services import gitlab_issues
-                        gitlab_issues.after_sync(db, client_id)
-                    except Exception:  # noqa: BLE001 - the sync carries on
-                        logger.warning(f"GitLab issues not refreshed for client {client_label(client_id)}", exc_info=True)
+                if checks:
+                    with sync_runs.checking():
+                        # The GitLab issues raised from Rule Monitoring and still shown there: their state now.
+                        # Quiet when GitLab doesn't answer; they keep what TIDE had.
+                        with sync_runs.step("GitLab issues"):
+                            try:
+                                from app.services import gitlab_issues
+                                gitlab_issues.after_sync(db, client_id)
+                            except Exception:  # noqa: BLE001 - the sync carries on
+                                logger.warning(f"GitLab issues not refreshed for client {client_label(client_id)}", exc_info=True)
 
-                # Elastic's own validator on the custom rules whose query, indexes or fields changed (#7).
-                with sync_runs.step("Elastic's validator") as _s:
-                    try:
-                        from app.services import elastic_validator
-                        elastic_ids = {s["id"] for s in siems if is_elastic(s)}
-                        checked = elastic_validator.check_synced(
-                            db, client_id, {(sid, sp) for sid, sp in synced_scopes if sid in elastic_ids})
-                        _s["note"] = f"{checked['checked']} of {checked['rules']} custom rules checked"
-                        if checked["checked"]:
-                            logger.info(f"Elastic's validator checked {checked['checked']} of {checked['rules']} custom "
-                                        f"rules for client {client_label(client_id)}: {checked['problems']} problems")
-                    except Exception as _elastic_exc:  # noqa: BLE001 - the sync carries on
-                        logger.warning(f"Elastic's validator didn't run for client {client_label(client_id)}", exc_info=True)
-                        sync_runs.step_failed("Elastic's validation", _elastic_exc)
+                        # Elastic's own validator on the custom rules whose query, indexes or fields changed (#7).
+                        with sync_runs.step("Elastic's validator") as _s:
+                            try:
+                                from app.services import elastic_validator
+                                elastic_ids = {s["id"] for s in siems if is_elastic(s)}
+                                checked = elastic_validator.check_synced(
+                                    db, client_id, {(sid, sp) for sid, sp in synced_scopes if sid in elastic_ids})
+                                _s["note"] = f"{checked['checked']} of {checked['rules']} custom rules checked"
+                                if checked["checked"]:
+                                    logger.info(f"Elastic's validator checked {checked['checked']} of {checked['rules']} custom "
+                                                f"rules for client {client_label(client_id)}: {checked['problems']} problems")
+                            except Exception as _elastic_exc:  # noqa: BLE001 - the sync carries on
+                                logger.warning(f"Elastic's validator didn't run for client {client_label(client_id)}", exc_info=True)
+                                sync_runs.step_failed("Elastic's validation", _elastic_exc)
 
                 # What needs action in the destinations this sync covered (Rule Monitoring).
                 from app.services import rule_issues
@@ -1543,7 +1553,8 @@ def _sync_rules(client_id: str, force_mapping: bool = False, only_siem_id: str |
 
 
 async def trigger_sync(client_id: str, force_mapping: bool = False, only_siem_id: str | None = None,
-                       only_space: str | None = None, run_id: str | None = None, on_turn=None, on_rules=None):
+                       only_space: str | None = None, run_id: str | None = None, on_turn=None, on_rules=None,
+                       checks: bool = True):
     """Async wrapper around :func:`run_elastic_sync`.
 
     ``client_id`` is **required** (per-tenant since 4.1.13). Runs the sync
@@ -1551,7 +1562,7 @@ async def trigger_sync(client_id: str, force_mapping: bool = False, only_siem_id
     ``only_siem_id``/``only_space``: see :func:`run_elastic_sync`. ``run_id`` (the run's id in
     sync_history) is stamped on every log line the sync writes on its worker thread. ``on_turn`` is
     called if the sync had to wait for another of its client and its turn has now come (``sync_gate``);
-    ``on_rules(count)`` once its rules are up to date and its checks begin.
+    ``on_rules(count)`` once its rules are up to date and its checks begin; ``checks=False``, the rules only.
     """
     if not client_id:
         raise ValueError(
@@ -1566,5 +1577,6 @@ async def trigger_sync(client_id: str, force_mapping: bool = False, only_siem_id
         from app.services import sync_gate
         with run_context(run_id or "-", client_id), sync_gate.telling(on_turn):
             return run_elastic_sync(client_id=client_id, force_mapping=force_mapping,
-                                    only_siem_id=only_siem_id, only_space=only_space, on_rules=on_rules)
+                                    only_siem_id=only_siem_id, only_space=only_space, on_rules=on_rules,
+                                    checks=checks)
     return await loop.run_in_executor(None, _run)

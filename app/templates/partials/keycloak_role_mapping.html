@@ -31,11 +31,11 @@
                 {% endif %}
             </td>
             <td class="mgmt-users__more">
-                {# A button in the row, as Manage users' Remove is: a dialog keeps its clicks, so no ⋮ in it. #}
+                {# A button in the row: a dialog keeps its clicks, so no ⋮ in it. #}
                 <button name="Delete Mapping" type="button" class="btn btn-ghost btn-sm text-danger btn-xs"
                         hx-delete="/api/management/keycloak/role-mapping/{{ m.id }}"
                         hx-target="#kc-mapping-body" hx-swap="innerHTML"
-                        hx-confirm="Delete the mapping of '{{ m.kc_name }}' to {{ m.role | title }}? Nobody's clients or roles change."
+                        data-confirm-title="Delete mapping" data-confirm-label="Delete" hx-confirm="Delete the mapping of '{{ m.kc_name }}' to {{ m.role | title }}? Nobody's clients or roles change."
                         title="Delete this mapping">{{ icon('trash-2', '12') }} Delete</button>
             </td>
         </tr>

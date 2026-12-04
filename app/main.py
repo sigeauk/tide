@@ -147,6 +147,7 @@ def _start_sync_job(client_id: str, message: str = "Initialising sync…", *, ac
         "finished_at": None,
         "rule_count": 0,
         "client_id": client_id,
+        "checks": (scope or {}).get("checks", True) is not False,
     }
     # Evict oldest finished jobs once past the cap; running jobs are kept.
     if len(_sync_jobs) > _MAX_SYNC_JOBS:
@@ -179,14 +180,15 @@ def _update_sync_job(job_id: str, state: str, message: str = "", rule_count: int
         job["rule_count"] = rule_count
 
 
-def _rules_ready(job_id: str, count: int) -> None:
-    """A sync's rules are up to date and its checks have begun (its first stage ended): the tracker says so,
-    and refreshes the rules once (/api/sync/status)."""
+def _rules_ready(job_id: str, count: int, checks: bool = True) -> None:
+    """A sync's rules are up to date and its checks have begun (its first stage ended), or, a sync of the
+    rules only, it is finishing: the tracker says so, and refreshes the rules once (/api/sync/status)."""
     job = _sync_jobs.get(job_id)
     if job is None:
         return
     job["rules_ready"] = count
-    job["message"] = f"Rules up to date ({count}). Checking them: data, alerts and Rule Monitoring…"
+    job["message"] = (f"Rules up to date ({count}). Checking them: data, alerts and Rule Monitoring…" if checks
+                      else f"Rules up to date ({count}). Finishing…")
 
 
 def get_last_sync_time(rules=None) -> str:
@@ -213,7 +215,7 @@ def get_last_sync_time(rules=None) -> str:
 
 
 async def scheduled_sync(force_mapping=False, client_id: str | None = None, job_id: str | None = None,
-                         only_siem_id: str | None = None, only_space: str | None = None):
+                         only_siem_id: str | None = None, only_space: str | None = None, checks: bool = True):
     """Per-tenant Elastic sync, triggered by user actions, or the opt-in maintenance window (#82).
 
     Detection rules are per-tenant since 4.1.13 — there is no scheduled
@@ -228,7 +230,7 @@ async def scheduled_sync(force_mapping=False, client_id: str | None = None, job_
 
     ``only_siem_id``/``only_space``: narrow the sync to one linked
     destination instead of every (siem, space) pair — see
-    ``app.services.sync.run_elastic_sync``.
+    ``app.services.sync.run_elastic_sync``. ``checks=False``: the rules only (Rule Health's Sync), see there.
 
     Triggers: manual ``Sync`` button on /rules, the
     post-promote refresh in ``api/promotion.py:promote_rule``, and the
@@ -263,9 +265,9 @@ async def scheduled_sync(force_mapping=False, client_id: str | None = None, job_
         # Run the actual sync
         result = await trigger_sync(
             client_id=client_id, force_mapping=force_mapping, only_siem_id=only_siem_id, only_space=only_space,
-            run_id=job_id,
+            run_id=job_id, checks=checks,
             on_turn=(lambda: _update_sync_job(job_id, "running", "Fetching detection rules…")) if job_id else None,
-            on_rules=(lambda count: _rules_ready(job_id, count)) if job_id else None)
+            on_rules=(lambda count: _rules_ready(job_id, count, checks)) if job_id else None)
 
         count = result if isinstance(result, int) else 0
         missed = _destinations_missed(client_id, started, only_siem_id, only_space)
@@ -871,7 +873,7 @@ async def _run_maintenance_window(trigger: str = "scheduled", by: str = "mainten
                 if db.get_client_siems(c["id"])]
 
     async def sync_client(client_id: str) -> dict:
-        job_id = _start_sync_job(client_id, actor=by, trigger="maintenance")
+        job_id = _start_sync_job(client_id, actor=by, trigger="maintenance", scope={"checks": True})
         await scheduled_sync(client_id=client_id, job_id=job_id)
         run = next((r for r in sync_runs.recent([client_id], kind="rules", limit=5) if r["id"] == job_id), None) or {}
         return {"status": run.get("status") or "success", "detail": run.get("error") or ""}
@@ -1608,7 +1610,8 @@ def create_app() -> FastAPI:
                     headers.append((k, v))
             request.scope["headers"] = headers
         response = await call_next(request)
-        if stale:
+        # Not when the answer sets it afresh (a sign-in): the later header would undo that.
+        if stale and not any(k == b"set-cookie" and v.startswith(b"active_client_id=") for k, v in response.raw_headers):
             response.delete_cookie("active_client_id")
         return response
 
@@ -1741,6 +1744,8 @@ def create_app() -> FastAPI:
     from app.models.rules import rule_language_name as _rule_language_name, rule_type_name as _rule_type_name
     templates.env.filters["rule_type_name"] = _rule_type_name           # "threat_match" -> "Indicator match"
     templates.env.filters["rule_language_name"] = _rule_language_name   # "kuery" -> "KQL"
+    from app.services.icons import or_dash as _or_dash
+    templates.env.filters["or_dash"] = _or_dash                          # nothing there -> a muted "—"
 
     # --- Add global template variables so all templates have access ---
     templates.env.globals["env"] = settings
@@ -3135,10 +3140,9 @@ def create_app() -> FastAPI:
         except Exception as _exc:
             logger.warning(f"client_connectors read for client {client_label(client_id)} failed: {_exc}")
             client_connectors, available_connectors = [], []
-        # Available users not yet assigned
-        all_users = db.get_all_users()
-        assigned_user_ids = {u["id"] for u in client_users}
-        available_users = [u for u in all_users if u["id"] not in assigned_user_ids]
+        # Users not yet on this client, for Add users
+        from app.api.management import users_to_add
+        available_users = users_to_add(db, client_users)
         # Roles available for tenant assignment + each assigned user's roles here and how they sign in.
         all_roles = db.get_all_roles()
         from app.api.management import _decorate_client_users
@@ -3287,7 +3291,7 @@ def create_app() -> FastAPI:
             return HTMLResponse(f"""
             <div id="sync-status" class="sync-tracker sync-complete" data-clear-after="4000">
                 {_icon("check-circle", "16")}
-                <span>Sync complete</span>
+                <span>{"Checks complete" if job.get("checks") else "Sync complete"}</span>
             </div>
             """, headers={"HX-Trigger": "refreshRules, syncComplete"})
         elif state == "error":

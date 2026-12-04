@@ -60,7 +60,7 @@
         <button name="Remove Technique" type="button" role="menuitem" class="rh-more__item rh-more__item--danger"
                 title="Delete this technique from the template"
                 hx-delete="{{ step_url }}" hx-target="#modal-container" hx-swap="innerHTML" hx-include="unset"
-                hx-confirm="Delete this technique from {{ detail.baseline_name }}? Systems the template was applied to keep their own copy.">
+                data-confirm-title="Delete technique" data-confirm-label="Delete" hx-confirm="Delete this technique from {{ detail.baseline_name }}? Systems the template was applied to keep their own copy.">
           {{ icon('trash-2', '14') }}<span>Delete technique</span>
         </button>
         {% endcall %}

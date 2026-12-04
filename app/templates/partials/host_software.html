@@ -67,7 +67,7 @@
                     <div class="rh-more__sep" role="separator"></div>
                     <button name="Delete Software" type="button" role="menuitem" class="rh-more__item rh-more__item--danger"
                             hx-delete="/api/inventory/software/{{ sw.id }}?host_id={{ host.id }}"
-                            hx-confirm="Remove '{{ sw.name }}'?"
+                            data-confirm-title="Remove software" data-confirm-label="Remove" hx-confirm="Remove '{{ sw.name }}'?"
                             hx-target="#software-section"
                             hx-swap="innerHTML">
                         {{ icon('trash-2', '15') }}<span>Remove</span>

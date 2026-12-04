@@ -19,7 +19,7 @@
     <p class="metric-value">{{ per_day(m.per_day) }}</p>
     <p class="metric-label">Alerts a day from them</p>
     <p class="metric-sub">{% if m.all_per_day %}{{ '{:.0%}'.format(m.per_day / m.all_per_day) }} of all {{ per_day(m.all_per_day) }} a day{% else %}No alerts counted{% endif %}</p>
-    <div class="metric-tip" role="tooltip">Alerts a day over the last 7 days, as of the last sync: the rules to tune, then every rule in the destinations shown.</div>
+    <div class="metric-tip" role="tooltip">Alerts a day over the last 7 days, as of the last checks (Run checks, or the maintenance window overnight): the rules to tune, then every rule in the destinations shown.</div>
 {% endcall %}
 
 {% call metric_card('not_actionable', none, none, 'metric-card--tip', tip=true) %}

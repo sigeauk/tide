@@ -40,7 +40,7 @@
                 {% if user and not user.is_superadmin and not user.roles %}<span class="text-muted">No role on this client</span>{% endif %}
             </dd>
             <dt>Last signed in</dt>
-            <dd>{{ account.last_login.strftime('%Y-%m-%d %H:%M') if account.last_login else '—' }}</dd>
+            <dd>{{ account.last_login.strftime('%Y-%m-%d %H:%M') if account.last_login else 'Never' }}</dd>
         </dl>
 
         {% if user and not via_sso %}

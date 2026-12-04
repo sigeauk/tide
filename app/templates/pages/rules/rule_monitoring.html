@@ -1,14 +1,14 @@
 {% extends "base.html" %}
 {#
   Rule Monitoring (#67): the rules that need action, grouped by cause and who fixes it. As of the
-  last sync (app.services.rule_issues finds them at each sync). Context: api.rule_monitoring.page_context.
+  last sync and checks (app.services.rule_issues finds them at each sync, from what the checks last read). Context: api.rule_monitoring.page_context.
   The filter bar refreshes #rmon-list (which swaps the stat cards out of band) on every change.
 #}
 {% from "macros/icons.html" import icon %}
 {% from "macros/filters.html" import filter_choice, filter_multi, more_filters %}
 {% from "macros/menu.html" import more_button %}
 {% from "macros/help.html" import help_button with context %}
-{% from "macros/sync_ui.html" import sync_menu_items %}
+{% from "macros/sync_ui.html" import checks_menu_items %}
 
 {% block title %}Rule Monitoring | TIDE{% endblock %}
 
@@ -21,14 +21,14 @@
             {{ help_button('rule-monitoring') }}
         </h1>
         <p class="page-subtitle">Your rules that need fixing to work as they should, grouped by what causes it.</p>
-        <div id="rh-last-sync" hx-get="/api/rules/sync/last" hx-trigger="load, refreshRules from:body" hx-swap="innerHTML"></div>
+        <div id="rh-last-sync" hx-get="/api/rules/sync/last?checks=true" hx-trigger="load, refreshRules from:body" hx-swap="innerHTML"></div>
     </div>
     <div class="flex items-center gap-ms shrink-0">
         <div id="sync-status"></div>
         <div class="rh-more" data-more>
-            {{ more_button('More actions', title='Sync, raise an issue', attrs='name="More Actions"') }}
+            {{ more_button('More actions', title='Run checks, raise an issue', attrs='name="More Actions"') }}
             <div class="rh-more__menu" role="menu" hidden>
-                {{ sync_menu_items(client_siems) }}
+                {{ checks_menu_items(client_siems) }}
                 <div class="rh-more__sep" role="separator"></div>
                 <button name="Raise Issue for All Shown" type="button" role="menuitem" class="rh-more__item"
                     title="Raise every cause the filters show in GitLab, or copy them as Markdown for a ticket or a chat"

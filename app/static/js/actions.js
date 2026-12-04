@@ -170,6 +170,15 @@
     });
     TIDE.action('el.toggleNextHidden', function (e, el) { el.nextElementSibling.classList.toggle('hidden'); });
     TIDE.action('page.reload', function () { window.location.reload(); });
+    // A list's search box (data-input="list.filter" data-target="<list id>"): leaves out the list's
+    // [data-filter-text] rows that don't match, the words read as every search in TIDE reads them.
+    TIDE.action('list.filter', function (e, el) {
+        var list = document.getElementById(el.getAttribute('data-target')), matches = TIDE.searchMatcher(el.value);
+        if (!list) return;
+        list.querySelectorAll('[data-filter-text]').forEach(function (row) {
+            row.hidden = !!matches && !matches(row.getAttribute('data-filter-text'));
+        });
+    });
     // A filter bar's dropdown panel (Rule Health, a system's techniques): data-target is its id.
     TIDE.action('filterDropdown.toggle', function (e, el) {
         window.tideToggleFilterDropdown(el.getAttribute('data-target'));

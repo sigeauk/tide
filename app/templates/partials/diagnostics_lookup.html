@@ -11,7 +11,7 @@
 {%- if r.odd %} <span class="status-pill status-warning" title="Spaces at the start or end, doubled spaces, or invisible characters">{{ icon('triangle-alert', '11') }} Hidden characters</span>{% endif %}
 {%- endmacro %}
 
-{% macro when(v) %}{{ v.strftime('%Y-%m-%d %H:%M') if v else '—' }}{% endmacro %}
+{% macro when(v) %}{{ (v.strftime('%Y-%m-%d %H:%M') if v else '') | or_dash }}{% endmacro %}
 
 {% macro sync(item) %}
 {% if item.reachable is none %}<span class="status-pill status-muted">Not checked yet</span>
@@ -58,8 +58,8 @@
             {% if not it.active %}<span class="status-pill status-danger">Inactive</span>{% endif %}
         </header>
         <dl class="diag-facts">
-            <div><dt>Email</dt><dd>{{ it.email or '—' }}</dd></div>
-            <div><dt>Name</dt><dd>{{ it.full_name or '—' }}</dd></div>
+            <div><dt>Email</dt><dd>{{ it.email | or_dash }}</dd></div>
+            <div><dt>Name</dt><dd>{{ it.full_name | or_dash }}</dd></div>
             <div><dt>Sign-in</dt><dd>{{ it.provider }}{% if it.sso_linked %} · linked to a Keycloak account{% endif %}</dd></div>
             <div><dt>Last login</dt><dd>{{ when(it.last_login) }}</dd></div>
             <div><dt>Created</dt><dd>{{ when(it.created_at) }}</dd></div>

@@ -4,12 +4,13 @@
    rows + expiry_days), gitlab_instances, gitlab_purposes, gitlab_default_branch, gitlab_expiry_days,
    gitlab_destinations, has_backup_project.
    A project is used for rule backup, issues or both (p.uses). Each has its own access token, never
-   shown again; the edit popover's blank token keeps it. Every change re-renders this section, which
-   tests the project again. Each project's ⋮ has Test and Edit; the backup project's also Back up
-   now and Pause/Resume backups. The backup project shows its last backup (backing_up, last_backup:
-   app.services.gitlab_backup); while one runs, the section asks for itself again every few seconds.
+   shown again; Edit's blank token keeps it. Every change re-renders this section, which tests the
+   project again. The heading's Add project opens a dialog that only adds; each project's ⋮ has Test,
+   Edit (a dialog) and Remove, the backup project's also Back up now and Pause/Resume backups. The
+   backup project shows its last backup (backing_up, last_backup: app.services.gitlab_backup); while
+   one runs, the section asks for itself again every few seconds.
    What needs attention (p.attention: the test's problem, the backup's failure or what it left as it
-   was) sits in full behind the ⚠ beside the ⋮, in the same popover as Edit. #}
+   was) sits in full behind the ⚠ beside the ⋮, in a popover. #}
 {% from "macros/icons.html" import icon %}
 {% from "macros/modal.html" import close_button, empty_state %}
 {% from "macros/menu.html" import more_button %}
@@ -57,7 +58,7 @@
 {% endif %}
 {% endmacro %}
 
-{{ section_head('GitLab Projects', 'gitlab', client_gitlab_projects | length, 'Manage projects', 'edit-gitlab-modal', 'Link GitLab projects, or remove them') }}
+{{ section_head('GitLab Projects', 'gitlab', client_gitlab_projects | length, add='Add project', target='add-gitlab-modal', menu_title='Add a GitLab project for rule backup, issues or both') }}
 
 <div class="sys-section__body">
 {% if client_gitlab_projects %}
@@ -114,7 +115,7 @@
             </div>
             {% endif %}
             <div class="rh-more" data-more>
-                {{ more_button('Project actions', title=('Back up now, pause or resume backups, test or edit it' if p.backup else 'Test or edit it'),
+                {{ more_button('Project actions', title=('Back up now, pause or resume backups, test, edit or remove it' if p.backup else 'Test, edit or remove it'),
                                attrs='name="GitLab Project Actions"') }}
                 <div class="rh-more__menu" role="menu" hidden>
                     {% if p.backup and p.backup_paused %}
@@ -140,37 +141,59 @@
                             title="Test it the way TIDE will use it, with its token">{{ icon('zap', '15') }}<span>Test</span></button>
                     <button name="Edit Project" type="button" role="menuitem" class="rh-more__item"
                             title="Edit what it's used for, its name, access token{{ ', branch, folder and destinations' if p.backup else '' }}"
-                            data-click="clientSiems.toggleEdit" data-target="{{ edit_id }}">{{ icon('pencil', '15') }}<span>Edit</span></button>
+                            data-click="el.show" data-target="{{ edit_id }}">{{ icon('pencil', '15') }}<span>Edit</span></button>
+                    <div class="rh-more__sep" role="separator"></div>
+                    <button name="Remove Project" type="button" role="menuitem" class="rh-more__item rh-more__item--danger"
+                            hx-delete="/api/management/clients/{{ client.id }}/gitlab-projects/{{ p.id }}"
+                            hx-target="{{ section }}" hx-swap="innerHTML"
+                            data-confirm-title="Remove project" data-confirm-label="Remove"
+                            hx-confirm="Remove {{ p.project }} ({{ p.used_for | lower }}) from this client? TIDE no longer uses it. Nothing changes in GitLab.">
+                        {{ icon('x', '15') }}<span>Remove</span></button>
                 </div>
-            </div>
-            <div id="{{ edit_id }}" class="client-siem-edit-popover" style="display:none;" data-stop-click>
-                <form hx-post="/api/management/clients/{{ client.id }}/gitlab-projects/{{ p.id }}"
-                      hx-target="{{ section }}" hx-swap="innerHTML" class="stack gap-sm">
-                    <div>
-                        <label class="form-label">Name</label>
-                        <input type="text" name="name" value="{{ p.name or '' }}" class="form-input" placeholder="{{ p.project }}">
-                    </div>
-                    <div>
-                        <span class="form-label">Use it for</span>
-                        {{ use_boxes(p) }}
-                    </div>
-                    <div class="stack gap-sm client-gitlab-backup" data-gitlab-backup-only{% if not p.backup %} hidden{% endif %}>
-                        {{ backup_fields(p) }}
-                    </div>
-                    <div>
-                        <label class="form-label">New access token</label>
-                        <input type="password" name="token" class="form-input" autocomplete="new-password" placeholder="Leave blank to keep it">
-                    </div>
-                    <div class="flex justify-end gap-sm">
-                        <button type="button" class="btn btn-secondary btn-sm" data-click="clientSiems.toggleEdit" data-target="{{ edit_id }}">Cancel</button>
-                        <button type="submit" class="btn btn-primary btn-sm">{{ icon('save', '12') }} Save</button>
-                    </div>
-                </form>
             </div>
         </div>
     </div>
     {% endfor %}
 </div>
+
+{# Each project's Edit (its ⋮): what it's used for, its name, its token and, for rule backup, where. #}
+{% for p in client_gitlab_projects %}
+{% set edit_id = 'gitlab-edit-' ~ loop.index %}
+<div name="Edit Gitlab Project Modal" id="{{ edit_id }}" class="modal-overlay" style="display:none;"
+     data-click="backdrop.hide">
+    <div class="modal-content modal-md">
+        <div class="modal-header">
+            <h3 class="modal-title">Edit project</h3>
+            {{ close_button('name="Close Modal" data-click="el.hide" data-target="' ~ edit_id ~ '"') }}
+        </div>
+        <form name="Submit Gitlab Project Edit" hx-post="/api/management/clients/{{ client.id }}/gitlab-projects/{{ p.id }}"
+              hx-target="{{ section }}" hx-swap="innerHTML" class="stack gap-ms"
+              data-request-hides="{{ edit_id }}">
+            <p class="rule-help">{{ p.project }}{% if p.gitlab_label %} on {{ p.gitlab_label }}{% endif %}</p>
+            <div>
+                <label class="form-label" for="{{ edit_id }}-name">Name</label>
+                <input type="text" name="name" id="{{ edit_id }}-name" value="{{ p.name or '' }}" class="form-input" placeholder="{{ p.project }}">
+            </div>
+            <div>
+                <span class="form-label">Use it for</span>
+                {{ use_boxes(p) }}
+            </div>
+            <div class="stack gap-ms client-gitlab-backup" data-gitlab-backup-only{% if not p.backup %} hidden{% endif %}>
+                {{ backup_fields(p, edit_id ~ '-') }}
+            </div>
+            <div>
+                <label class="form-label" for="{{ edit_id }}-token">New access token</label>
+                <input type="password" name="token" id="{{ edit_id }}-token" class="form-input" autocomplete="new-password" placeholder="Leave blank to keep it">
+            </div>
+            <div class="modal-actions">
+                <button name="Cancel" type="button" class="btn btn-secondary"
+                        data-click="el.hide" data-target="{{ edit_id }}">Cancel</button>
+                <button name="Save Project" type="submit" class="btn btn-primary">Save</button>
+            </div>
+        </form>
+    </div>
+</div>
+{% endfor %}
 {% else %}
 {% call empty_state('gitlab') %}
     <p class="empty-state-title">No GitLab projects linked to this client yet.</p>
@@ -179,84 +202,65 @@
 {% endif %}
 </div>
 
-<!-- Edit GitLab Projects Modal -->
-<div name="Edit Gitlab Modal" id="edit-gitlab-modal" class="modal-overlay" style="display:none;"
+<!-- Add project -->
+<div name="Add Gitlab Modal" id="add-gitlab-modal" class="modal-overlay" style="display:none;"
      data-click="backdrop.hide">
     <div class="modal-content modal-md">
         <div class="modal-header">
-            <h3 class="modal-title">Manage GitLab projects &mdash; {{ client.name }}</h3>
-            {{ close_button('name="Close Modal" data-click="el.hide" data-target="edit-gitlab-modal"') }}
+            <h3 class="modal-title">Add project</h3>
+            {{ close_button('name="Close Modal" data-click="el.hide" data-target="add-gitlab-modal"') }}
         </div>
-        <div class="stack gap-md">
-            {% if client_gitlab_projects %}
+        {% if gitlab_instances %}
+        <form name="Submit Gitlab Project" hx-post="/api/management/clients/{{ client.id }}/gitlab-projects"
+              hx-target="{{ section }}" hx-swap="innerHTML" class="stack gap-ms"
+              data-request-hides="add-gitlab-modal">
             <div>
-                <label class="form-label">Currently linked</label>
-                <div class="stack gap-xs">
-                    {% for p in client_gitlab_projects %}
-                    <div class="u-bg-surface list-row list-row--plain">
-                        <span>{{ p.name or p.project }} <span class="badge badge-muted fs-2xs">{{ p.used_for }}</span></span>
-                        <button name="Remove" class="btn btn-ghost btn-sm text-danger btn-xs"
-                                hx-delete="/api/management/clients/{{ client.id }}/gitlab-projects/{{ p.id }}"
-                                hx-target="{{ section }}" hx-swap="innerHTML"
-                                hx-confirm="Unlink {{ p.project }} ({{ p.used_for | lower }}) from this client? Nothing changes in GitLab."
-                                data-request-hides="edit-gitlab-modal">
-                            {{ icon('x', '12') }} Remove
-                        </button>
-                    </div>
+                <label class="form-label" for="gitlab-add-instance">GitLab</label>
+                <select name="gitlab_id" id="gitlab-add-instance" class="form-input" required>
+                    {% for g in gitlab_instances %}
+                    <option value="{{ g.id }}">{{ g.label }} &mdash; {{ g.url }}</option>
                     {% endfor %}
-                </div>
+                </select>
             </div>
-            {% endif %}
-            {% if gitlab_instances %}
-            <hr class="divider-line">
-            <form name="Submit Gitlab Project" hx-post="/api/management/clients/{{ client.id }}/gitlab-projects"
-                  hx-target="{{ section }}" hx-swap="innerHTML" class="stack gap-ms"
-                  data-request-hides="edit-gitlab-modal">
-                <label class="form-label">Link a project</label>
-                <div>
-                    <label class="form-label" for="gitlab-add-instance">GitLab</label>
-                    <select name="gitlab_id" id="gitlab-add-instance" class="form-input" required>
-                        {% for g in gitlab_instances %}
-                        <option value="{{ g.id }}">{{ g.label }} &mdash; {{ g.url }}</option>
-                        {% endfor %}
-                    </select>
-                </div>
-                <div>
-                    <span class="form-label">Use it for</span>
-                    {{ use_boxes(none) }}
-                    {% if has_backup_project %}<span class="form-hint">Rules are already backed up to another project.</span>{% endif %}
-                </div>
-                <div>
-                    <label class="form-label" for="gitlab-add-project">Project</label>
-                    <input type="text" name="project" id="gitlab-add-project" class="form-input" required
-                           placeholder="group/project">
-                    <span class="form-hint">Its path, as in its address: <code>group/project</code>.</span>
-                </div>
-                <div>
-                    <label class="form-label" for="gitlab-add-name">Name (optional)</label>
-                    <input type="text" name="name" id="gitlab-add-name" class="form-input" placeholder="Engineering">
-                </div>
-                <div class="stack gap-ms client-gitlab-backup" data-gitlab-backup-only{% if has_backup_project %} hidden{% endif %}>
-                    {{ backup_fields(none, 'gitlab-add-') }}
-                </div>
-                <div>
-                    <label class="form-label" for="gitlab-add-token">Access token</label>
-                    <input type="password" name="token" id="gitlab-add-token" class="form-input" required autocomplete="new-password">
-                    <span class="form-hint">A project access token with the <code>api</code> scope: Developer role for rule backup
-                        (Maintainer if the branch is protected), Planner or above for issues only.</span>
-                </div>
-                <button name="Link Project" type="submit" class="btn btn-primary btn-sm">{{ icon('plus', '14') }} Link and test</button>
-            </form>
-            {% else %}
-            <p class="text-muted fs-base text-center">
-                No GitLab has been added yet. A Platform Admin adds one in
-                <a name="Management Integrations" href="/settings/management#mgmt-integrations" class="text-primary">Management &rsaquo; Integrations</a>.
-            </p>
-            {% endif %}
+            <div>
+                <span class="form-label">Use it for</span>
+                {{ use_boxes(none) }}
+                {% if has_backup_project %}<span class="form-hint">Rules are already backed up to another project.</span>{% endif %}
+            </div>
+            <div>
+                <label class="form-label" for="gitlab-add-project">Project</label>
+                <input type="text" name="project" id="gitlab-add-project" class="form-input" required
+                       placeholder="group/project">
+                <span class="form-hint">Its path, as in its address: <code>group/project</code>.</span>
+            </div>
+            <div>
+                <label class="form-label" for="gitlab-add-name">Name (optional)</label>
+                <input type="text" name="name" id="gitlab-add-name" class="form-input" placeholder="Engineering">
+            </div>
+            <div class="stack gap-ms client-gitlab-backup" data-gitlab-backup-only{% if has_backup_project %} hidden{% endif %}>
+                {{ backup_fields(none, 'gitlab-add-') }}
+            </div>
+            <div>
+                <label class="form-label" for="gitlab-add-token">Access token</label>
+                <input type="password" name="token" id="gitlab-add-token" class="form-input" required autocomplete="new-password">
+                <span class="form-hint">A project access token with the <code>api</code> scope: Developer role for rule backup
+                    (Maintainer if the branch is protected), Planner or above for issues only.</span>
+            </div>
             <div class="modal-actions">
-                <button name="Close Modal" type="button" class="btn btn-secondary"
-                        data-click="el.hide" data-target="edit-gitlab-modal">Close</button>
+                <button name="Cancel" type="button" class="btn btn-secondary"
+                        data-click="el.hide" data-target="add-gitlab-modal">Cancel</button>
+                <button name="Link Project" type="submit" class="btn btn-primary">{{ icon('plus', '15') }} Add and test</button>
             </div>
+        </form>
+        {% else %}
+        <p class="rm-empty">
+            No GitLab has been added yet. A Platform Admin adds one in
+            <a name="Management Integrations" href="/settings/management#mgmt-integrations" class="text-primary">Management &rsaquo; Integrations</a>.
+        </p>
+        <div class="modal-actions">
+            <button name="Close Modal" type="button" class="btn btn-secondary"
+                    data-click="el.hide" data-target="add-gitlab-modal">Close</button>
         </div>
+        {% endif %}
     </div>
 </div>

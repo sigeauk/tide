@@ -9,7 +9,7 @@ For whoever presents TIDE. The demo shows a client that looks covered and isn't:
 
 **You need:**
 - **TIDE** with an Elastic SIEM whose API key may make Kibana spaces (see *What its API key needs* in Documentation → Simulations);
-- **a client** to run it in: everything the demo adds is removed afterwards.
+- **a client** to run it in: everything the demo adds is removed afterwards. One with no rules of its own is best. On a client with rules, Threat Landscape counts those too, and Rule Monitoring and Rule Tuning list them all: set **SIEM** to *Simulation `<id>`* on each to see only the demo's.
 
 ## The story
 
@@ -43,20 +43,21 @@ A banking trojan reaches a finance user, Bob Smith, through an invoice opened fr
 
 1. **Simulations → Run → Start a simulation:**
    - **SIEM**: the demo SIEM.
+   - **Index prefix**, **Space name** and **Namespace**: as they are. The index names in this script are those the form gives when left alone: `simlogs-`, then the data's name, then `-sim<id>`.
    - **Noise**: *Normal*. **Speed**: 10.
    - **Scenario**: *TIDE demo: rogue root certificate*, with everything under **What to do** ticked.
    - **Players**: none (the demo has no questions).
    - **Start simulation**.
 2. **Wait for *Playing*,** about 3 minutes: setting up, then the 2-minute first pass, then its sync.
-3. **Wait 5 more minutes,** then in **Rule Health** choose **Sync**. By then every rule has run on the data, and the noisy rule has raised enough alerts for Rule Tuning's **Too many alerts**.
+3. **Wait 5 more minutes,** then on **Rule Monitoring** choose **⋮ › Run checks**. By then every rule has run on the data, and the noisy rule has raised enough alerts for Rule Tuning's **Too many alerts**.
 4. **Open, each in its own tab:**
    - **Threat Landscape**, with *Banking trojan crew (sim `<id>`)* open;
    - the system *Finance workstations (sim `<id>`)* on **Systems**;
-   - **Rule Monitoring** and **Rule Tuning**;
+   - **Rule Monitoring**, with **Filters → Rules** set to *Include disabled* (one of the demo's rules starts disabled), and **Rule Tuning**;
    - Kibana's rules in the simulation's space: **Open its space in Kibana** on the simulation, then Rules.
 5. **Check the system's figures:**
    - **Covered 50%** (4 of 8 techniques) and **Effective 25%** (2 not effective);
-   - **No coverage 2** (2 unmapped · 1 not counted);
+   - **No coverage 2** (1 unmapped · 1 not counted);
    - **Known gaps 2** (1 partly covered).
 
    Anything else: see section 12.
@@ -71,7 +72,7 @@ A banking trojan reaches a finance user, Bob Smith, through an invoice opened fr
 
 *Say:* "This is the group we're worried about: eight techniques. Threat Landscape counts five as covered, because we have a rule tagged for each, which is how Kibana's ATT&CK view counts too. Sounds good. Let's ask the question properly."
 
-*Say:* "A baseline can be a group's techniques: **⋮ → Create baseline** here makes one. Or it can be a scenario, as ours is: the steps of this attack, in order, on the systems it would hit."
+*Say:* "A baseline can be a group's techniques: **⋮ › Create baseline** here makes one. Or it can be a scenario, as ours is: the steps of this attack, in order, on the systems it would hit."
 
 ## 3. Where we stand (Manager), 3 minutes
 
@@ -90,21 +91,22 @@ A banking trojan reaches a finance user, Bob Smith, through an invoice opened fr
 |---|---|---|
 | *Proxy auto-config changed* | **Field not in the index mappings**: `registry_path` | "Ported from Splunk as written: `registry_path` is Splunk's field. In our data it's `registry.path`. Kibana runs it every minute and it never matches, silently." |
 | *Scheduled task created at logon* | **No index matches the index pattern**; **Blind windows between runs** | "Written for Elastic Defend's data, which we don't collect, and run every 10 minutes looking back 5, so half of every interval is never searched." |
-| *Certificate downloaded with certutil␠* | **Rule name has spaces around it** (info) | "The team's own rule: someone left it disabled, and a space after its name." |
-| *PowerShell started* | **Reached the maximum alerts per run** | "This one works too well: it stops at Kibana's 100-alert cap every run." (section 6) |
+| *Certificate downloaded with certutil␠* | **Rule name has spaces around it** (info; listed with **Rules** set to *Include disabled*) | "The team's own rule: someone left it disabled, and a space after its name." |
 
-**The fixes**, each in its rule's window (open it from the finding). TIDE writes each one to Kibana and records it in the rule's **History**.
+*PowerShell started* isn't listed here. It works, but raises too many alerts, so it is on **Rule Tuning** (section 6).
+
+**The fixes**, each in its rule's window (open it from the finding), where **Edit** is in the window's **⋮** menu. TIDE writes each one to Kibana and records it in the rule's **History**.
 
 - **Proxy rule:**
-  1. **Edit** → **Define rule**: change the query to `registry.path : *AutoConfigURL*`.
+  1. **⋮ › Edit** → **Define rule**: change the query to `registry.path : *AutoConfigURL*`.
   2. **Reason for change**: "Its field was Splunk's: ECS calls it registry.path." Save.
 - **Scheduled task rule:**
-  1. **Edit** → under **Index patterns**, tick **Use the default index** (`logs-*-sim<id>`, the simulation's data).
+  1. **⋮ › Edit** → **Define rule**: under **Index patterns**, tick **Use the default index** (`simlogs-*-sim<id>`, the simulation's data).
   2. **Schedule**: **Run every** `1m`, **Look back** `now-6m`.
   3. Give a reason, and save.
 - **certutil rule:**
   1. On Rule Monitoring's *Rule name has spaces around it*, choose **Remove the spaces**.
-  2. Enable the rule: in **Rule Health**, tick it and choose **Enable**. Or **Edit** → **Status**: *Enabled*, with a reason.
+  2. Enable the rule: on **Rule Health**, choose **⋮ › Bulk edit**, tick the rule and choose **Enable**. Or, in its window, **⋮ › Edit** → **Action** → **Status**: *Enabled*, with a reason.
 
 *Say:* "None of these was visible in Kibana as a problem. Each was one edit, made in TIDE and recorded."
 
@@ -113,18 +115,19 @@ A banking trojan reaches a finance user, Bob Smith, through an invoice opened fr
 **Step 4, *Rogue root certificate installed*: Partial coverage.**
 1. Open it. Its **Coverage** has the Sigma rule *New Root Certificate Installed Via Certutil.EXE*, and a known gap: "Procedure B: a root certificate added to the machine's store, by PowerShell or straight in the registry."
    *Say:* "Kibana's ATT&CK coverage counts T1553.004 as covered because one rule carries the tag. TIDE says partly: the attacker can do it two ways, and we watch one."
-2. **Elastic rules** → *Creation or Modification of Root Certificate* → **⋮ → Deploy**.
-   - In the form, under **Index patterns**, tick **Use the default index** (`logs-*-sim<id>`). Elastic's own patterns search every namespace on the SIEM.
+2. In the same window, under **Elastic rules**: *Creation or Modification of Root Certificate* → **⋮ › Deploy**.
+   - In the form, **Create rule**: **Target SIEM / space** is already *Simulation `<id>`*, the one destination the simulation's system is measured on.
+   - Under **Index patterns**, tick **Use the default index** (`simlogs-*-sim<id>`). Elastic's own patterns search every namespace on the SIEM.
    - **Status**: *Enabled*, **Run every** `1m`, **Author**: your name.
    - **Deploy rule**.
-3. Once the sync after saving finishes: **Coverage ⋮ → Add coverage → Rule (alerting)**, search *Root Certificate*, and pick the new rule.
-4. The gap's **⋮ → Delete**. Its reason stays in the technique's **History**.
+3. Once the sync after saving finishes: **Coverage ⋮ › Add coverage → Rule (alerting)**, search *Root Certificate*, and pick the new rule.
+4. The gap's **⋮ › Delete**. Its reason stays in the technique's **History**.
 
 **Step 6, *PDFs made to open the payload*: No coverage.**
-1. Open it, then **Sigma rules** → *Change Default File Association Via Assoc* → **⋮ → Convert**.
-2. Choose the pipeline *ECS Windows*.
+1. Open it. In its window, under **Sigma rules**: *Change Default File Association Via Assoc* → **⋮ › Convert**.
+2. Choose the **Pipeline** *ECS Windows*, then **Convert**.
 3. In the **Create rule** form, the query is filled in for you:
-   - **Create rule**: the destination *Simulation `<id>`* (its index patterns follow, `logs-*-sim<id>`);
+   - **Create rule**: **Target SIEM / space** is already *Simulation `<id>`*, with its index patterns (`simlogs-*-sim<id>`);
    - **Status**: *Enabled*, **Run every** `1m`, **Author**: your name, and a reason;
    - **Create rule**.
 4. Map it from **Coverage**, as in step 4.
@@ -135,17 +138,17 @@ A banking trojan reaches a finance user, Bob Smith, through an invoice opened fr
 
 ## 6. Tuning, 3 minutes (45-minute version)
 
-- **Rule Tuning:** *PowerShell started* shows **Too many alerts** and **Alerts spiked**. *Say:* "Most of these are the Splunk forwarder's own PowerShell, on every server. Alerts like these bury the real ones."
+- **Rule Tuning:** *PowerShell started* shows **Reached the maximum alerts per run**, **Too many alerts** and **Alerts spiked**. *Say:* "This one works too well: it stops at Kibana's 100-alert cap every run. Most of these are the Splunk forwarder's own PowerShell, on every server. Alerts like these bury the real ones."
 - **In its window:**
   1. **Record outcome…**: **Outcome** *Benign true positive* (the forwarder's own PowerShell: expected, but no use to the SOC), **Alerts** 100, and **Needs tuning** ticked.
-  2. **Edit**:
+  2. **⋮ › Edit**:
      - **Rule name**: *PowerShell download cradle*;
-     - **Index patterns**: the Sysmon data only, `logs-windows.sysmon_operational-sim<id>`;
+     - **Index patterns**: the Sysmon data only, `simlogs-windows.sysmon_operational-sim<id>`;
      - the query: `event.type : "start" and process.name : "powershell.exe" and process.command_line : (*DownloadString* or *Net.WebClient*)`;
      - and a reason.
   3. **Mark as tuned…**.
 - **If the client has GitLab:** **Raise issue** on the rule shows how a finding becomes someone's task.
-- **What stays:** both Rule Tuning findings stay on the tuned rule. They describe the alerts it raised today, and **Mark as tuned…** says TIDE shows the effect after 14 days.
+- **What stays:** the tuned rule stays on Rule Tuning, with **Too many alerts** and **Alerts spiked**, and **No true positives** and **Mostly expected activity** from the outcome you recorded. They describe the alerts it raised today, and **Mark as tuned…** says TIDE shows the effect after 14 days.
 
 In the 20-minute version, leave the rule as it is. It counts as covered and effective, because a noisy rule still works.
 
@@ -153,13 +156,13 @@ In the 20-minute version, leave the rule as it is. It counts as covered and effe
 
 1. **Simulations → Run** → the simulation → **Replay again…** on its row → **Replay again**. *Say:* "The same attack, again, stamped now. A rule only looks a few minutes back, so the rules we just fixed never saw the first one."
 2. **Wait for it:** about 2 minutes, while it shows *Replaying*. It's back to *Playing* once the data is in and the sync is done.
-3. **Wait a minute for the 1-minute rules to run,** then **Rule Health → Sync**.
+3. **Wait a minute for the 1-minute rules to run,** then **Rule Monitoring** → **⋮ › Run checks**.
 4. **The system's figures:**
    - **Covered 88%** (7 of 8) and **Effective 88%** (7 of 8);
    - **No coverage 0**;
    - **Known gaps 1**, the interception.
 5. **Kibana's alerts in the space:** each fixed rule has fired on the second pass. And **Threat Landscape**: the crew is now 8 of 8 covered. Elastic's root certificate rule is also tagged Adversary-in-the-Middle (T1557), yet the system still shows the interception as a known gap. *Say:* "The tag says we catch the interception. We don't: the rule sees the certificate go in, not the traffic being read. TIDE keeps the gap on record."
-6. **⋮ → Export report** on the system: the coverage, each technique's state, what covers it and its rules' health, ready for the CISO.
+6. **⋮ › Export report** on the system: the coverage, each technique's state, what covers it and its rules' health, ready for the CISO.
 
 *Say:* "We didn't just write rules. We proved each one fires on the attack, and the report says so. And the lesson of the last step: an ATT&CK id on a rule isn't coverage. Know the procedures you need to catch, because one technique can have many."
 
@@ -180,7 +183,7 @@ In the 20-minute version, leave the rule as it is. It counts as covered and effe
 - **Does TIDE change our rules on its own?** No. Each change here was someone's, made through TIDE into Kibana and recorded.
 - **Where do the Sigma and Elastic rules come from?** Both libraries, and MITRE ATT&CK, are bundled in TIDE. It needs no internet.
 - **What makes a rule not effective?** Any error Rule Monitoring finds, a field the rule matches on that no index has, or one that's never filled, or a rule that has never run.
-- **How often does TIDE check?** At each sync: when someone chooses Sync, or in the maintenance window if a super admin turns it on.
+- **How often does TIDE check?** Whenever someone chooses **Run checks** on Rule Monitoring or Rule Tuning, and in the maintenance window overnight if a super admin turns it on. Rule Health's **Sync** reads the rules only.
 - **Can we run this on our own SIEM?** Yes: the simulation makes its own space, replays into its own data streams, and Clean up removes it all.
 
 ## 10. The 20- and 45-minute versions
@@ -210,10 +213,12 @@ Two simulations can't set up, replay or clean up on the same SIEM at once.
 
 | You see | Why | Do |
 |---|---|---|
-| The figures don't match section 1 | A rule hasn't run on the data yet, or the last sync was too early | Wait a minute, then **Rule Health → Sync** |
-| No **Too many alerts** on Rule Tuning | It needs about 700 alerts: a few minutes into the first pass | Wait, and **Sync**. **Alerts spiked** shows the same story |
+| The figures don't match section 1 | A rule hasn't run on the data yet, or the last sync was too early | Wait a minute, then **Rule Monitoring** → **⋮ › Run checks** |
+| Rule Monitoring or Rule Tuning lists hundreds of rules | The client has rules of its own | Set **SIEM** to *Simulation `<id>`* |
+| No **Rule name has spaces around it** on Rule Monitoring | Its rule is disabled, and Rule Monitoring lists enabled rules until told otherwise | **Filters → Rules**: *Include disabled* |
+| No **Too many alerts** on Rule Tuning | It needs about 700 alerts: a few minutes into the first pass | Wait, and **Run checks**. **Alerts spiked** shows the same story |
 | A fixed rule is still not effective | It hasn't run since the fix | Wait a minute, then **Sync this rule** in its window |
-| The deployed root certificate rule shows **No recent events in the index pattern** | **Use the default index** wasn't ticked, so it searches Elastic's own patterns on every namespace | **Edit** → under **Index patterns**, tick **Use the default index** |
+| The deployed root certificate rule shows **No recent events in the index pattern** | **Use the default index** wasn't ticked, so it searches Elastic's own patterns on every namespace | **⋮ › Edit** → under **Index patterns**, tick **Use the default index** |
 | The converted Sigma query names `Image` or `CommandLine` | The wrong pipeline | **Convert** again with *ECS Windows* |
 | A new rule isn't in **Add coverage**'s list | The sync after saving it hasn't finished | Wait for it, then search again |
 | No **Replay again…** button | It is still setting up | Wait for *Replaying* or *Playing* |

@@ -1,11 +1,16 @@
 {# Partial: client_baselines.html
-   Context: client_baselines (list of baseline objects), client (dict), available_baselines (list), all_clients (list)
+   Context: client_baselines (list of baseline objects), client (dict), all_clients (the other clients),
+   can_switch (the viewer may make this client their active one).
+   A client's baseline templates are the ones in its own database, so one is added by copying it from
+   another client (the heading's Add baseline) and deleted from its ⋮. New templates are made on the Baselines
+   page, which a template's name, and its ⋮ → Open, opens.
 #}
 {% from "macros/icons.html" import icon %}
-{% from "macros/modal.html" import empty_state %}
+{% from "macros/modal.html" import close_button, empty_state %}
+{% from "macros/menu.html" import more_button %}
 {% from "components/window_ui.html" import section_head %}
 
-{{ section_head('Baselines', 'shield', client_baselines | length, 'Manage baselines', 'edit-baselines-modal', 'Add, clone or remove baseline templates') }}
+{{ section_head('Baselines', 'shield', client_baselines | length, add='Add baseline', target='add-baseline-modal', menu_title='Copy a baseline template here from another client') }}
 
 <div class="sys-section__body">
 {% if client_baselines %}
@@ -27,6 +32,28 @@
             <span class="client-list-item__meta">{{ bl.description[:80] }}{% if bl.description|length > 80 %}&hellip;{% endif %}</span>
             {% endif %}
         </div>
+        <div class="relative flex-none">
+            <div class="rh-more" data-more>
+                {{ more_button('Baseline actions', title='Open this template, or delete it' if can_switch else 'Delete this template', attrs='name="Baseline Actions"') }}
+                <div class="rh-more__menu" role="menu" hidden>
+                    {% if can_switch %}
+                    <button name="Open Baseline Item" type="button" role="menuitem" class="rh-more__item"
+                            hx-post="/api/clients/switch" hx-vals='{{ {"client_id": client.id} | tojson }}' hx-swap="none"
+                            data-done-go="{{ '/baselines?baseline_id=' ~ (bl.id | urlencode) ~ '&group=baseline' }}">
+                        {{ icon('external-link', '15') }}<span>Open</span>
+                    </button>
+                    <div class="rh-more__sep" role="separator"></div>
+                    {% endif %}
+                    <button name="Delete Template" type="button" role="menuitem" class="rh-more__item rh-more__item--danger"
+                            hx-delete="/api/management/clients/{{ client.id }}/baselines/{{ bl.id }}"
+                            hx-target="#client-baselines-section" hx-swap="innerHTML"
+                            data-confirm-title="Delete template" data-confirm-label="Delete"
+                            hx-confirm="Delete the template {{ bl.name }} and its techniques? Systems it was applied to keep their own copy.">
+                        {{ icon('trash-2', '15') }}<span>Delete template</span>
+                    </button>
+                </div>
+            </div>
+        </div>
     </div>
     {% endfor %}
 </div>
@@ -35,4 +62,53 @@
     <p>No baselines assigned to this client yet.</p>
 {% endcall %}
 {% endif %}
+</div>
+
+<!-- Add baseline: copy one from another client -->
+<div name="Add Baseline Modal" id="add-baseline-modal" class="modal-overlay" style="display:none;"
+     data-click="backdrop.hide">
+    <div class="modal-content modal-md">
+        <div class="modal-header">
+            <h3 class="modal-title">Add baseline</h3>
+            {{ close_button('name="Close Modal"
+                    data-click="el.hide" data-target="add-baseline-modal"') }}
+        </div>
+        {% if all_clients %}
+        <form name="Submit Clone Baseline" hx-post="/api/management/clients/{{ client.id }}/clone-baseline"
+              hx-target="#client-baselines-section" hx-swap="innerHTML"
+              class="stack gap-ms"
+              data-request-hides="add-baseline-modal">
+            <p class="rule-help">Copy a baseline template here from another client; theirs stays as it is. New templates are made on the Baselines page.</p>
+            <div>
+                <label class="form-label" for="add-baseline-source-client">Clone from client</label>
+                <select id="add-baseline-source-client" name="source_client_id" class="form-input" required
+                        hx-get="/api/management/clients/{{ client.id }}/clone-baseline/baselines"
+                        hx-target="#edit-clone-baseline-select"
+                        hx-trigger="change" hx-include="this" hx-swap="innerHTML">
+                    <option value="" disabled selected>Select a client&hellip;</option>
+                    {% for c in all_clients %}
+                    <option value="{{ c.id }}">{{ c.name }}</option>
+                    {% endfor %}
+                </select>
+            </div>
+            <div>
+                <label class="form-label" for="edit-clone-baseline-select">Baseline</label>
+                <select name="baseline_id" id="edit-clone-baseline-select" class="form-input" required>
+                    <option value="" disabled selected>Select a client first&hellip;</option>
+                </select>
+            </div>
+            <div class="modal-actions">
+                <button name="Cancel" type="button" class="btn btn-secondary"
+                        data-click="el.hide" data-target="add-baseline-modal">Cancel</button>
+                <button name="Clone Baseline" type="submit" class="btn btn-primary">{{ icon('copy', '15') }} Clone baseline</button>
+            </div>
+        </form>
+        {% else %}
+        <p class="rm-empty">There is no other client to copy a baseline from. New templates are made on the Baselines page.</p>
+        <div class="modal-actions">
+            <button name="Close Modal" type="button" class="btn btn-secondary"
+                    data-click="el.hide" data-target="add-baseline-modal">Close</button>
+        </div>
+        {% endif %}
+    </div>
 </div>

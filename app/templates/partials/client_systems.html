@@ -1,11 +1,36 @@
 {# Partial: client_systems.html
-   Context: system_summaries (list of SystemSummary), client (dict), available_systems (list), all_clients (list)
+   Context: system_summaries (list of SystemSummary), client (dict), all_clients (the other clients),
+   client_systems (plain systems, when there are no summaries).
+   A client's systems are the ones in its own database, so one is added by moving it here from
+   another client (the heading's Add system) and leaves by moving it to another (its ⋮, the page's
+   #move-system-modal). New systems are made, and deleted, on the Systems page.
 #}
 {% from "macros/icons.html" import icon %}
-{% from "macros/modal.html" import empty_state %}
+{% from "macros/modal.html" import close_button, empty_state %}
+{% from "macros/menu.html" import more_button %}
 {% from "components/window_ui.html" import section_head %}
 
-{{ section_head('Systems', 'monitor', system_summaries | length if system_summaries is defined else client_systems | length, 'Manage systems', 'edit-systems-modal', 'Add, move or remove systems') }}
+{# A system's ⋮: Open, Move to another client…. #}
+{% macro system_menu(sys) -%}
+<div class="relative flex-none">
+    <div class="rh-more" data-more>
+        {{ more_button('System actions', title='Open it, or move it to another client' if all_clients else 'Open it', attrs='name="System Actions"') }}
+        <div class="rh-more__menu" role="menu" hidden>
+            <a name="Open System" role="menuitem" class="rh-more__item" href="/systems/{{ sys.id }}">
+                {{ icon('external-link', '15') }}<span>Open</span>
+            </a>
+            {% if all_clients %}
+            <button name="Move System" type="button" role="menuitem" class="rh-more__item"
+                    data-click="clientDetail.moveSystem" data-id="{{ sys.id }}" data-name="{{ sys.name }}">
+                {{ icon('arrow-right-left', '15') }}<span>Move to another client&hellip;</span>
+            </button>
+            {% endif %}
+        </div>
+    </div>
+</div>
+{%- endmacro %}
+
+{{ section_head('Systems', 'monitor', system_summaries | length if system_summaries is defined else client_systems | length, add='Add system', target='add-system-modal', menu_title='Move a system here from another client') }}
 
 <div class="sys-section__body">
 {% set items = system_summaries if system_summaries is defined else [] %}
@@ -31,11 +56,12 @@
             <span class="client-list-item__meta">{{ icon('package', '12') }} {{ summary.software_count }} pkg</span>
             <span class="client-list-item__meta">{{ icon('clipboard-list', '12') }} {{ summary.baseline_count }} baseline{{ 's' if summary.baseline_count != 1 }}{% if summary.baseline_count > 0 %} ({{ summary.baseline_coverage_pct }}%{% if summary.baseline_effective_pct != summary.baseline_coverage_pct %}, {{ summary.baseline_effective_pct }}% effective{% endif %}){% endif %}</span>
         </div>
+        {{ system_menu(sys) }}
     </div>
     {% endfor %}
 </div>
 {% elif client_systems is defined and client_systems %}
-{# Fallback for Python renderer that passes plain system objects #}
+{# Systems without their summaries #}
 <div class="client-list">
     {% for sys in client_systems %}
     <div class="client-list-item client-list-item--active">
@@ -45,6 +71,7 @@
             <span class="badge badge-muted fs-xs">{{ sys.classification }}</span>
             {% endif %}
         </div>
+        {{ system_menu(sys) }}
     </div>
     {% endfor %}
 </div>
@@ -53,4 +80,53 @@
     <p>No systems assigned to this client yet.</p>
 {% endcall %}
 {% endif %}
+</div>
+
+<!-- Add system: move one here from another client -->
+<div name="Add System Modal" id="add-system-modal" class="modal-overlay" style="display:none;"
+     data-click="backdrop.hide">
+    <div class="modal-content modal-md">
+        <div class="modal-header">
+            <h3 class="modal-title">Add system</h3>
+            {{ close_button('name="Close Modal"
+                    data-click="el.hide" data-target="add-system-modal"') }}
+        </div>
+        {% if all_clients %}
+        <form name="Submit Move From" hx-post="/api/management/clients/{{ client.id }}/move-from"
+              hx-target="#client-systems-section" hx-swap="innerHTML"
+              class="stack gap-ms"
+              data-request-hides="add-system-modal">
+            <p class="rule-help">Move a system here from another client. It brings its devices, baselines and history. New systems are made on the Systems page.</p>
+            <div>
+                <label class="form-label" for="add-system-source-client">Move from client</label>
+                <select id="add-system-source-client" name="source_client_id" class="form-input" required
+                        hx-get="/api/management/clients/{{ client.id }}/move-from/systems"
+                        hx-target="#edit-move-from-system-select"
+                        hx-trigger="change" hx-include="this" hx-swap="innerHTML">
+                    <option value="" disabled selected>Select a client&hellip;</option>
+                    {% for c in all_clients %}
+                    <option value="{{ c.id }}">{{ c.name }}</option>
+                    {% endfor %}
+                </select>
+            </div>
+            <div>
+                <label class="form-label" for="edit-move-from-system-select">System</label>
+                <select name="system_id" id="edit-move-from-system-select" class="form-input" required>
+                    <option value="" disabled selected>Select a client first&hellip;</option>
+                </select>
+            </div>
+            <div class="modal-actions">
+                <button name="Cancel" type="button" class="btn btn-secondary"
+                        data-click="el.hide" data-target="add-system-modal">Cancel</button>
+                <button name="Move Here" type="submit" class="btn btn-primary">{{ icon('arrow-right-left', '15') }} Move here</button>
+            </div>
+        </form>
+        {% else %}
+        <p class="rm-empty">There is no other client to move a system from. New systems are made on the Systems page.</p>
+        <div class="modal-actions">
+            <button name="Close Modal" type="button" class="btn btn-secondary"
+                    data-click="el.hide" data-target="add-system-modal">Close</button>
+        </div>
+        {% endif %}
+    </div>
 </div>

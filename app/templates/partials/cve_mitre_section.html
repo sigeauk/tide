@@ -13,13 +13,13 @@
     <div class="cve-mitre-pills">
         {{ mitre_pill(t.technique_id, covered=t.has_detection, rule_count=t.rule_count) }}
         {# Allow removal only for manually added overrides — we offer a remove button for all #}
-        <button name="Delete Techniques" class="btn btn-danger btn-sm cve-mitre-x"
+        <button name="Delete Techniques" type="button" class="rm-x" aria-label="Remove technique"
                 hx-delete="/api/inventory/cve/{{ cve_id }}/techniques/{{ t.technique_id }}"
                 hx-target="#cve-mitre-section"
                 hx-swap="outerHTML"
-                hx-confirm="Remove {{ t.technique_id }} from this CVE?"
+                data-confirm-title="Remove technique" data-confirm-label="Remove" hx-confirm="Remove {{ t.technique_id }} from this CVE?"
                 title="Remove technique">
-            {{ icon('x', '10') }}
+            {{ icon('x', '13') }}
         </button>
     </div>
     {% endfor %}
@@ -33,7 +33,7 @@
 
 <!-- Add Technique Form -->
 <div class="cve-mitre-add">
-    <span class="fs-sm text-muted fw-600">Add Technique:</span>
+    <span class="fs-sm text-muted fw-600">Add technique:</span>
     <form name="Submit Techniques" class="flex gap-sm items-center"
           hx-post="/api/inventory/cve/{{ cve_id }}/techniques"
           hx-target="#cve-mitre-section"

@@ -29,13 +29,13 @@
         {{ det.source }}
       </div>
     </div>
-    <button name="Delete Detect" class="btn btn-danger btn-sm"
+    <button name="Delete Detect" type="button" class="rm-x" title="Remove" aria-label="Remove"
             hx-delete="/api/inventory/cve/{{ cve_id }}/detect/{{ det.id }}"
             hx-target="#detection-section-inner"
             hx-swap="outerHTML"
-            hx-confirm="Remove this detection entry?"
+            data-confirm-title="Remove detection" data-confirm-label="Remove" hx-confirm="Remove this detection entry?"
            >
-      {{ icon('x','12') }}
+      {{ icon('x', '13') }}
     </button>
   </div>
   {% endfor %}

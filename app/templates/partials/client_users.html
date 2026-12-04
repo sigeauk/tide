@@ -1,10 +1,11 @@
 {# Partial: client_users.html
    Context: client_users (list of user dicts, each with _roles: their roles on THIS client, and _source:
             how they sign in, as Settings → Management → Users shows it), client (dict), available_users
-            (list), all_roles (list of role dicts), viewer or user (who is looking: only a super admin can
+            (list, each with _kc_start: their starting roles from Keycloak), all_roles (list of role dicts), viewer or user (who is looking: only a super admin can
             change SUPPORT and SIM ADMIN).
    Laid out as Settings → Management → Users is (#133): a user can hold several roles on a client (their
-   permissions are the most any gives), shown as words and changed with ⋮ › Edit roles. Roles are TIDE's:
+   permissions are the most any gives), shown as words and changed with ⋮ › Edit roles; the heading's
+   Add users opens a dialog that only adds (several at once), and ⋮ › Remove takes them off this client. Roles are TIDE's:
    Keycloak's Role mapping only gave a single sign-on user their start.
 #}
 {% from "macros/icons.html" import icon %}
@@ -14,7 +15,7 @@
 {% set who = viewer if viewer is defined and viewer else user %}
 {% set may_support = who is defined and who and who.is_superadmin %}
 
-{{ section_head('Assigned users', 'users', client_users | length, 'Manage users', 'edit-users-modal', 'Assign users and their roles, or remove them') }}
+{{ section_head('Assigned users', 'users', client_users | length, add='Add users', target='add-user-modal', menu_title='Add users to this client and choose their roles') }}
 
 <div class="sys-section__body">
 {% if client_users %}
@@ -28,7 +29,7 @@
     {% for u in client_users %}
         <tr>
             <td>{{ u.username }}</td>
-            <td>{{ u.email or '-' }}</td>
+            <td>{{ u.email | or_dash }}</td>
             <td>{{ u._source | safe }}</td>
             <td data-roles="{{ (u._roles or []) | sort | join(',') }}">
                 {%- if u._roles %}{{ u._roles | sort | map('replace', '_', ' ') | map('title') | join(', ') }}{% else %}<span class="text-muted">None</span>{% endif -%}
@@ -46,8 +47,9 @@
                         <button name="Remove" type="button" role="menuitem" class="rh-more__item rh-more__item--danger"
                                 hx-delete="/api/management/clients/{{ client.id }}/users/{{ u.id }}"
                                 hx-target="#client-users-section" hx-swap="innerHTML"
-                                hx-confirm="Remove '{{ u.username }}' from this client?">
-                            {{ icon('x', '15') }}<span>Remove from client</span>
+                                data-confirm-title="Remove user" data-confirm-label="Remove"
+                                hx-confirm="Remove {{ u.username }} from this client? They can no longer open it. Their account, and their roles on other clients, stay as they are.">
+                            {{ icon('x', '15') }}<span>Remove</span>
                         </button>
                     </div>
                 </div>
@@ -63,72 +65,63 @@
 {% endif %}
 </div>
 
-<!-- Edit Users Modal -->
-<div name="Edit Users Modal" id="edit-users-modal" class="modal-overlay" style="display:none;"
+<!-- Add users -->
+<div name="Add Users Modal" id="add-user-modal" class="modal-overlay" style="display:none;"
      data-click="backdrop.hide">
     <div class="modal-content modal-md">
         <div class="modal-header">
-            <h3 class="modal-title">Manage users — {{ client.name }}</h3>
+            <h3 class="modal-title">Add users</h3>
             {{ close_button('name="Close Modal"
-                    data-click="el.hide" data-target="edit-users-modal"') }}
+                    data-click="el.hide" data-target="add-user-modal"') }}
         </div>
-        <div class="stack gap-md">
-            <!-- Current users with remove -->
-            {% if client_users %}
+        {# Several at once, with the same roles: Analyst ticked to start. A single sign-on user's
+           starting role from Keycloak's Role mapping (#133) is shown beside their name. #}
+        {% if available_users is defined and available_users %}
+        <form name="Submit Users" hx-post="/api/management/clients/{{ client.id }}/users"
+              hx-target="#client-users-section" hx-swap="innerHTML"
+              class="stack gap-ms"
+              data-request-hides="add-user-modal">
             <div>
-                <label class="form-label">Current users</label>
-                <div class="stack gap-xs">
-                    {% for u in client_users %}
-                    <div class="u-bg-surface list-row list-row--plain">
-                        <span>{{ u.username }}</span>
-                        <button name="Remove" class="btn btn-ghost btn-sm text-danger btn-xs"
-                                hx-delete="/api/management/clients/{{ client.id }}/users/{{ u.id }}"
-                                hx-target="#client-users-section" hx-swap="innerHTML"
-                                hx-confirm="Remove '{{ u.username }}' from this client?"
-                               >
-                            {{ icon('x', '12') }} Remove
-                        </button>
-                    </div>
+                {% if may_support %}
+                <label class="form-label" for="add-user-search">Users</label>
+                <input id="add-user-search" type="search" class="form-input" autocomplete="off"
+                       placeholder="Search by name, username or email…"
+                       data-input="list.filter" data-target="add-user-list">
+                <div class="sim-start__list mt-sm" id="add-user-list">
+                    {% for u in available_users %}
+                    <label class="role-checkbox sim-choice" data-filter-text="{{ u.username }} {{ u.full_name or '' }} {{ u.email or '' }}">
+                        <input type="checkbox" name="user_id" value="{{ u.id }}">
+                        {% set named = u.full_name and u.full_name != u.username %}
+                        <span>{{ u.full_name or u.username }}{% if named or u._kc_start %} <span class="text-secondary text-sm">{{ u.username if named }}{% if u._kc_start %}{{ ' · ' if named }}Keycloak: {{ u._kc_start | map('replace', '_', ' ') | map('title') | join(', ') }}{% endif %}</span>{% endif %}</span>
+                    </label>
                     {% endfor %}
                 </div>
-            </div>
-            {% endif %}
-            <!-- Assign user form: picking a user ticks the starting role Keycloak's Role mapping gives
-                 them (api.management.assign_user_roles), Analyst otherwise. -->
-            {% if available_users is defined and available_users %}
-            <hr class="divider-line">
-            <form name="Submit Users" hx-post="/api/management/clients/{{ client.id }}/users"
-                  hx-target="#client-users-section" hx-swap="innerHTML"
-                  class="stack gap-ms"
-                  data-request-hides="edit-users-modal">
-                <label class="form-label" for="assign-user-{{ client.id }}">Assign user</label>
-                {% if may_support %}
-                <select id="assign-user-{{ client.id }}" name="user_id" class="form-input" required
-                        hx-get="/api/management/clients/{{ client.id }}/assign-roles" hx-trigger="change"
-                        hx-include="this" hx-target="#assign-roles-{{ client.id }}" hx-swap="outerHTML">
-                    <option value="" disabled selected>Select a user&hellip;</option>
-                    {% for u in available_users %}
-                    <option value="{{ u.id }}">{{ u.username }}{% if u.full_name %} &mdash; {{ u.full_name }}{% endif %}{% if u.email %} ({{ u.email }}){% endif %}</option>
-                    {% endfor %}
-                </select>
                 {% else %}
-                {# A client admin types the username: users on other clients aren't listed to them. #}
-                <input id="assign-user-{{ client.id }}" type="text" name="username" class="form-input" required
-                       autocomplete="off" placeholder="Their exact username"
-                       hx-get="/api/management/clients/{{ client.id }}/assign-roles" hx-trigger="change"
-                       hx-include="this" hx-target="#assign-roles-{{ client.id }}" hx-swap="outerHTML">
+                {# A client admin types the usernames: users on other clients aren't listed to them. #}
+                <label class="form-label" for="add-user-names">Usernames</label>
+                <textarea id="add-user-names" name="usernames" class="form-input" rows="3" required
+                          autocomplete="off" placeholder="Their exact usernames, one to a line or with commas between"></textarea>
                 {% endif %}
-                {% if all_roles is defined and all_roles %}
+            </div>
+            {% if all_roles is defined and all_roles %}
+            <div>
                 <span class="form-label">Roles on this client</span>
                 {% with checked=["ANALYST"] %}{% include "partials/client_assign_roles.html" %}{% endwith %}
-                {% endif %}
-                <button name="Assign User" type="submit" class="btn btn-primary btn-sm">{{ icon('plus', '14') }} Assign user</button>
-            </form>
+                <p class="form-hint">Everyone added gets these roles. Someone already on this client keeps the roles they have.</p>
+            </div>
             {% endif %}
             <div class="modal-actions">
-                <button name="Close Modal" type="button" class="btn btn-secondary"
-                        data-click="el.hide" data-target="edit-users-modal">Close</button>
+                <button name="Cancel" type="button" class="btn btn-secondary"
+                        data-click="el.hide" data-target="add-user-modal">Cancel</button>
+                <button name="Assign Users" type="submit" class="btn btn-primary">{{ icon('plus', '15') }} Add users</button>
             </div>
+        </form>
+        {% else %}
+        <p class="rm-empty">Every user is on this client already. New accounts are made in Management &rsaquo; Users.</p>
+        <div class="modal-actions">
+            <button name="Close Modal" type="button" class="btn btn-secondary"
+                    data-click="el.hide" data-target="add-user-modal">Close</button>
         </div>
+        {% endif %}
     </div>
 </div>

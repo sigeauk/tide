@@ -1,7 +1,7 @@
 /*
  * Management (pages/admin/management.html and the tabs app/api/management.py renders into it):
  * the Clients/Users tab bar, the dialogs Add integration opens (SIEM, OpenCTI connector, GitLab,
- * Keycloak; each saves into the Integrations list, #mgmt-integrations), the Sigma
+ * Keycloak; each saves into the Integrations list, #mgmt-integrations), Users' ticks and bulk bar, the Sigma
  * pipeline and template editors with their tenant assignment, and the Query tab's presets.
  */
 (function () {
@@ -440,15 +440,25 @@
 
     function deleteAsset(type) {
         var a = assets[type];
-        if (!a.current || !confirm('Delete this ' + a.label + '?')) return;
-        apiJson(a.api + '/' + encodeURIComponent(a.current), { method: 'DELETE' })
-            .then(function () { newAsset(type); loadList(type); })
-            .catch(function (err) { status(type, err.message || 'Could not delete the ' + a.label + '.', true); });
+        if (!a.current) return;
+        var name = a.current;
+        var shown = document.createElement('span');
+        shown.textContent = name;                     // the dialog takes HTML
+        window.tideConfirm({
+            title: 'Delete ' + a.label,
+            body: 'Delete the ' + a.label + ' ' + shown.innerHTML + "? This can't be undone.",
+            confirmLabel: 'Delete',
+        }).then(function (ok) {
+            if (!ok) return;
+            apiJson(a.api + '/' + encodeURIComponent(name), { method: 'DELETE' })
+                .then(function () { newAsset(type); loadList(type); })
+                .catch(function (err) { status(type, err.message || 'Could not delete the ' + a.label + '.', true); });
+        });
     }
 
     function openAssign(type) {
         var current = assets[type].current;
-        if (!current) { alert('Save the ' + type + ' first, then assign tenants.'); return; }
+        if (!current) { status(type, 'Save the ' + assets[type].label + ' first, then assign tenants.', true); return; }
         assignTarget = { type: type, filename: current };
         $('sigma-assign-title').textContent = 'Assign tenants — ' + current;
         $('sigma-assign-error').textContent = '';
@@ -543,6 +553,45 @@
         updateQueryActions();
     }
     TIDE.page('#mgmt-query-root', updateQueryActions);
+
+    // ── Users: tick several, then the bulk bar's Add to client… ──
+    // The bar shows while anyone is ticked. Its action posts the ids ticked for its dialog
+    // (#modal-container); the dialog's answer draws Users again, which clears the ticks.
+    function userTicks() { return Array.prototype.slice.call(document.querySelectorAll('#management-content input[data-user-tick]')); }
+    function tickedUsers() { return userTicks().filter(function (box) { return box.checked; }); }
+    function refreshUserBulk() {
+        var bar = $('users-bulk-bar'), all = $('users-bulk-all');
+        if (!bar) return;
+        var boxes = userTicks(), n = tickedUsers().length;
+        bar.hidden = n === 0;
+        $('users-bulk-count').textContent = n + ' selected';
+        if (all) { all.checked = n > 0 && n === boxes.length; all.indeterminate = n > 0 && n < boxes.length; }
+    }
+    function tickAllUsers(on) {
+        userTicks().forEach(function (box) { box.checked = on; });
+        refreshUserBulk();
+    }
+    function userBulkDialog() {
+        var body = new URLSearchParams();
+        tickedUsers().forEach(function (box) { body.append('user_id', box.value); });
+        fetch('/api/management/users/bulk/dialog', {
+            method: 'POST', credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: body.toString(),
+        })
+            .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.text(); })
+            .then(function (html) {
+                var box = $('modal-container');
+                box.innerHTML = html;
+                if (window.htmx) htmx.process(box);
+            })
+            .catch(function (err) { showToast('Could not open the dialog: ' + err.message, 'error'); });
+    }
+    TIDE.actions('mgmtUsers', {
+        tick: refreshUserBulk,
+        all: function (e, box) { tickAllUsers(box.checked); },
+        clear: function () { tickAllUsers(false); },
+        bulk: userBulkDialog,
+    });
 
     TIDE.actions('mgmt', {
         tab: activateTab,

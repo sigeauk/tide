@@ -41,7 +41,7 @@
     {% elif key == 'sub' and it.sub_tactics %}<td class="rt-sub" title="{{ it.sub }}">{% for t in it.sub_tactics %}<span class="cat-card__tactic">{{ tactic_icon(t, '12') }} {{ t }}</span>{% endfor %}</td>
     {% elif key == 'coverage' %}<td>{% if it.coverage %}{{ coverage_pill(it.coverage) }}{% else %}<span class="text-muted">—</span>{% endif %}</td>
     {% elif key == 'sources' %}<td>{{ source_pills(it.sources, source_meta) }}</td>
-    {% else %}<td class="rt-sub" title="{{ it[key] }}">{{ it[key] if it[key] not in (none, '') else '—' }}</td>
+    {% else %}<td class="rt-sub" title="{{ it[key] }}">{{ it[key] | or_dash }}</td>
     {% endif %}
     {% endfor %}
 </tr>

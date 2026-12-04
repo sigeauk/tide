@@ -1,0 +1,139 @@
+{
+  "about": "Written by test/sim_tinsel_breach_events.py: what each log file holds. Edit the generator, not this.",
+  "built_from": "Events made for the scenario (CC0-1.0).",
+  "span": [
+    "2026-12-08T01:40:00.000Z",
+    "2026-12-08T03:35:00.000Z"
+  ],
+  "events": {
+    "logs": 685,
+    "noise": 6404
+  },
+  "in_window": {
+    "logs": 401,
+    "noise": 3244
+  },
+  "files": [
+    {
+      "file": "logs/db_audit.ndjson.gz",
+      "source": "db_audit",
+      "format": "ecs",
+      "events": 24,
+      "in_window": 24,
+      "first": "2026-12-08T02:33:04.702Z",
+      "last": "2026-12-08T02:46:30.730Z",
+      "bytes": 1607,
+      "clock_offset_seconds": 0.0
+    },
+    {
+      "file": "logs/mail_gateway.ndjson.gz",
+      "source": "mail_gateway",
+      "format": "ecs",
+      "events": 80,
+      "in_window": 38,
+      "first": "2026-12-08T01:41:58.307Z",
+      "last": "2026-12-08T03:33:24.785Z",
+      "bytes": 6393,
+      "clock_offset_seconds": 0.0
+    },
+    {
+      "file": "logs/security.ndjson.gz",
+      "source": "security",
+      "format": "ecs",
+      "events": 45,
+      "in_window": 26,
+      "first": "2026-12-08T01:40:52.288Z",
+      "last": "2026-12-08T03:33:41.120Z",
+      "bytes": 5583,
+      "clock_offset_seconds": 0.0
+    },
+    {
+      "file": "logs/stream-dns.ndjson.gz",
+      "source": "stream-dns",
+      "format": "ecs",
+      "events": 57,
+      "in_window": 28,
+      "first": "2026-12-08T01:40:42.652Z",
+      "last": "2026-12-08T03:34:55.743Z",
+      "bytes": 2113,
+      "clock_offset_seconds": 0.0
+    },
+    {
+      "file": "logs/stream-http.ndjson.gz",
+      "source": "stream-http",
+      "format": "ecs",
+      "events": 172,
+      "in_window": 92,
+      "first": "2026-12-08T01:40:42.772Z",
+      "last": "2026-12-08T03:34:55.863Z",
+      "bytes": 7515,
+      "clock_offset_seconds": 0.0
+    },
+    {
+      "file": "logs/sysmon.ndjson.gz",
+      "source": "sysmon",
+      "format": "ecs",
+      "events": 307,
+      "in_window": 193,
+      "first": "2026-12-08T01:40:42.692Z",
+      "last": "2026-12-08T03:34:55.783Z",
+      "bytes": 70039,
+      "clock_offset_seconds": 0.0
+    },
+    {
+      "file": "noise/db_audit.ndjson.gz",
+      "source": "db_audit",
+      "format": "ecs",
+      "events": 370,
+      "in_window": 180,
+      "first": "2026-12-08T01:40:21.210Z",
+      "last": "2026-12-08T03:34:55.996Z",
+      "bytes": 13010,
+      "clock_offset_seconds": 0.0
+    },
+    {
+      "file": "noise/security.ndjson.gz",
+      "source": "security",
+      "format": "ecs",
+      "events": 434,
+      "in_window": 219,
+      "first": "2026-12-08T01:40:13.946Z",
+      "last": "2026-12-08T03:34:52.689Z",
+      "bytes": 45990,
+      "clock_offset_seconds": 0.0
+    },
+    {
+      "file": "noise/stream-dns.ndjson.gz",
+      "source": "stream-dns",
+      "format": "ecs",
+      "events": 857,
+      "in_window": 451,
+      "first": "2026-12-08T01:40:04.784Z",
+      "last": "2026-12-08T03:34:41.655Z",
+      "bytes": 23402,
+      "clock_offset_seconds": 0.0
+    },
+    {
+      "file": "noise/stream-http.ndjson.gz",
+      "source": "stream-http",
+      "format": "ecs",
+      "events": 1613,
+      "in_window": 842,
+      "first": "2026-12-08T01:40:13.795Z",
+      "last": "2026-12-08T03:34:53.274Z",
+      "bytes": 81450,
+      "clock_offset_seconds": 0.0
+    },
+    {
+      "file": "noise/sysmon.ndjson.gz",
+      "source": "sysmon",
+      "format": "ecs",
+      "events": 3130,
+      "in_window": 1552,
+      "first": "2026-12-08T01:40:00.389Z",
+      "last": "2026-12-08T03:34:55.494Z",
+      "bytes": 953477,
+      "clock_offset_seconds": 0.0
+    }
+  ]
+}

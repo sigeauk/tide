@@ -177,9 +177,6 @@
                         <div class="asset-editor__bar">
                             <input name="Pipeline Name Input" type="text" id="pipeline-name-input" class="form-input asset-editor__name"
                                    placeholder="pipeline-name">
-                            <button name="Save" type="button" class="btn btn-primary btn-sm" data-click="mgmt.assetSave" data-asset="pipeline">Save</button>
-                            <button name="Delete" type="button" class="btn btn-danger btn-sm" id="pipeline-delete-btn"
-                                    data-click="mgmt.assetDelete" data-asset="pipeline" style="display:none;">Delete</button>
                         </div>
                         <textarea id="pipeline-yaml-editor" class="asset-editor__yaml"></textarea>
                         <div id="pipeline-tenants-row" class="asset-editor__tenants">
@@ -189,6 +186,11 @@
                                     data-click="mgmt.assignOpen" data-asset="pipeline">
                                 Assign tenants…
                             </button>
+                        </div>
+                        <div class="modal-actions">
+                            <button name="Delete" type="button" class="btn btn-danger mr-auto" id="pipeline-delete-btn"
+                                    data-click="mgmt.assetDelete" data-asset="pipeline" style="display:none;">{{ icon('trash-2', '15') }} Delete</button>
+                            <button name="Save" type="button" class="btn btn-primary" data-click="mgmt.assetSave" data-asset="pipeline">Save</button>
                         </div>
                         <div id="pipeline-status" class="status-line"></div>
                     </div>
@@ -220,9 +222,6 @@
                         <div class="asset-editor__bar">
                             <input name="Template Name Input" type="text" id="template-name-input" class="form-input asset-editor__name"
                                    placeholder="template-name">
-                            <button name="Save" type="button" class="btn btn-primary btn-sm" data-click="mgmt.assetSave" data-asset="template">Save</button>
-                            <button name="Delete" type="button" class="btn btn-danger btn-sm" id="template-delete-btn"
-                                    data-click="mgmt.assetDelete" data-asset="template" style="display:none;">Delete</button>
                         </div>
                         <textarea id="template-yaml-editor" class="asset-editor__yaml"></textarea>
                         <div id="template-tenants-row" class="asset-editor__tenants">
@@ -232,6 +231,11 @@
                                     data-click="mgmt.assignOpen" data-asset="template">
                                 Assign tenants…
                             </button>
+                        </div>
+                        <div class="modal-actions">
+                            <button name="Delete" type="button" class="btn btn-danger mr-auto" id="template-delete-btn"
+                                    data-click="mgmt.assetDelete" data-asset="template" style="display:none;">{{ icon('trash-2', '15') }} Delete</button>
+                            <button name="Save" type="button" class="btn btn-primary" data-click="mgmt.assetSave" data-asset="template">Save</button>
                         </div>
                         <div id="template-status" class="status-line"></div>
                     </div>

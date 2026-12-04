@@ -10,7 +10,7 @@ from typing import Optional
 from urllib.parse import urlencode, urlsplit
 import secrets
 
-from app.services.icons import icon as _icon
+from app.services.icons import icon as _icon, or_dash as _or_dash
 from app.api.deps import AuthDep, SettingsDep, CurrentUser, DbDep
 from app.config import get_settings
 from app.services import errors
@@ -118,6 +118,21 @@ async def login(
     return response
 
 
+def _open_client(response: Response, db, user, secure: bool, current: Optional[str] = None) -> None:
+    """Point the browser at the client this sign-in opens: one the person holds a role on
+    (``db.landing_client_id``). ``current`` is the client the browser was last on: it is kept while
+    they still hold a role there, so a single sign-on user comes back to where they were."""
+    try:
+        if current and (user.is_superadmin or db.get_user_roles(user.id, client_id=current)):
+            return
+        client_id = db.landing_client_id(user.id, any_client=user.is_superadmin)
+        if client_id:
+            response.set_cookie(key="active_client_id", value=client_id, httponly=True, secure=secure,
+                                samesite="lax", max_age=86400)
+    except Exception as e:
+        logger.warning(f"Could not choose the client to open for user {user_label(user.id)}: {e}")
+
+
 @router.post("/local-login", name="auth_local_login")
 async def local_login(
     request: Request,
@@ -172,35 +187,7 @@ async def local_login(
         max_age=86400,  # 24 hours
     )
 
-    # Set active_client_id cookie so the user lands on their assigned tenant.
-    # Priority: user's is_default client → first assigned client → system default.
-    _cid = None
-    try:
-        with db.get_shared_connection() as conn:
-            row = conn.execute(
-                "SELECT client_id FROM user_clients WHERE user_id = ? AND is_default = true LIMIT 1",
-                [user.id],
-            ).fetchone()
-            if row:
-                _cid = row[0]
-            else:
-                row = conn.execute(
-                    "SELECT client_id FROM user_clients WHERE user_id = ? LIMIT 1",
-                    [user.id],
-                ).fetchone()
-                if row:
-                    _cid = row[0]
-        if _cid:
-            response.set_cookie(
-                key="active_client_id",
-                value=_cid,
-                httponly=True,
-                secure=use_secure,
-                samesite="lax",
-                max_age=86400,
-            )
-    except Exception as e:
-        logger.warning(f"Could not resolve default client for user {user_label(user.id)}: {e}")
+    _open_client(response, db, user, use_secure)
 
     # Clear Keycloak cookies to prevent stale SSO tokens from shadowing local sessions.
     response.delete_cookie(
@@ -226,6 +213,7 @@ async def auth_callback(
     request: Request,
     auth: AuthDep,
     settings: SettingsDep,
+    db: DbDep,
     code: Optional[str] = Query(None),
     state: Optional[str] = Query(None),
     error: Optional[str] = Query(None),
@@ -267,7 +255,7 @@ async def auth_callback(
 
     # The one place an SSO sign-in is recorded (provisions a first-time user, sets last_login);
     # later requests with the cookie only read the user.
-    auth.get_user_from_token(tokens["access_token"], login=True)
+    user = auth.get_user_from_token(tokens["access_token"], login=True)
 
     # Set tokens in cookies
     response = RedirectResponse(url=local_path(started.get("next")), status_code=302)
@@ -296,7 +284,9 @@ async def auth_callback(
             samesite="lax",
             max_age=tokens.get("refresh_expires_in", 86400),
         )
-    
+    if user:
+        _open_client(response, db, user, use_secure, current=request.cookies.get("active_client_id"))
+
     return response
 
 
@@ -371,8 +361,8 @@ async def get_current_user_info(
     return HTMLResponse(f"""
     <div>
         <p><strong>Username:</strong> {escape(user.username or '')}</p>
-        <p><strong>Email:</strong> {escape(user.email or 'N/A')}</p>
-        <p><strong>Name:</strong> {escape(user.name or 'N/A')}</p>
+        <p><strong>Email:</strong> {_or_dash(user.email)}</p>
+        <p><strong>Name:</strong> {_or_dash(user.name)}</p>
         <p><strong>Roles:</strong> {escape(', '.join(user.roles))}</p>
     </div>
     """)

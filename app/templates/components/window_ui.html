@@ -6,7 +6,7 @@
   the handle, or arrow keys on it), and remembers the arrangement under the root's data-layout-key.
 #}
 {% from "macros/icons.html" import icon %}
-{% from "macros/menu.html" import more_button, manage_menu %}
+{% from "macros/menu.html" import more_button, add_button %}
 
 {# ``open=false``: a section drawn folded (the window opens with fewer); once the user opens
    it, it opens so from then on (app.js, the fold memory). #}
@@ -25,15 +25,16 @@
 </h2>
 {%- endmacro %}
 
-{# A page section's head, as a system's page has them: its title (which folds it) and its ⋮, where
-   ``item`` opens the section's dialog (``target``; a client's sections). It sits in a
+{# A page section's head, as a system's page has them: its title (which folds it) and, on a
+   client's sections, ``add`` ("Add connector"): the button opening the section's dialog (``target``,
+   its id; ``menu_title`` its tip). It sits in a
    .sys-section[data-fold], above a .sys-section__body, under a [data-fold-store] that keeps which
    are collapsed (app.js). #}
-{% macro section_head(title, icon_name, count=none, item=none, target=none, menu_title='') -%}
+{% macro section_head(title, icon_name, count=none, add=none, target=none, menu_title='') -%}
 <div class="sys-section__head">
     {{ section_title(title, icon_name, count) }}
-    {%- if item %}
-    {{ manage_menu(title, item, target, menu_title) }}
+    {%- if add %}
+    {{ add_button(add, target, menu_title) }}
     {%- endif %}
 </div>
 {%- endmacro %}
@@ -58,7 +59,7 @@
 {% macro remove_btn(url, title, confirm, name='Remove') -%}
 <button name="{{ name }}" type="button" class="rm-x" title="{{ title }}" aria-label="{{ title }}"
         hx-delete="{{ url }}" hx-target="#modal-container" hx-swap="innerHTML" hx-include="unset"
-        hx-confirm="{{ confirm }}">{{ icon('x', '13') }}</button>
+        data-confirm-title="{{ name | capitalize }}" data-confirm-label="Remove" hx-confirm="{{ confirm }}">{{ icon('x', '13') }}</button>
 {%- endmacro %}
 
 {# A small square-cornered label on a card: a SIEM destination (in its colour), a system, a tactic. #}
@@ -86,7 +87,7 @@
 {% endif %}
 <div class="score-ring score-ring--{{ tone }}{{ ' score-ring--empty' if ev is none }}{{ ' ' ~ cls if cls }}" style="--score: {{ ev or 0 }}"
      title="{{ title }}" role="img" aria-label="{{ title }}">
-    <span class="score-ring__value">{{ ev if ev is not none else '–' }}</span>
+    <span class="score-ring__value">{{ ev if ev is not none else '—' }}</span>
 </div>
 {%- endmacro %}
 

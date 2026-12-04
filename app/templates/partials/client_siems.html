@@ -1,13 +1,15 @@
 {# Partial: client_siems.html — a client's Linked SIEMs section (its Integrations tab). Its
    Validation, Rule Monitoring and Rule scoring sections are client_validation.html, client_monitoring.html and client_scoring.html.
    Context: client_siems (list of SIEM dicts), client (dict), available_siems (list), siem_rule_counts (dict space->counts)
+   The heading's Add SIEM links one SIEM and one of its spaces; a linked one's ⋮ has Edit (its name,
+   default index and card colour, as a dialog) and Remove.
 #}
 {% from "macros/icons.html" import icon %}
 {% from "macros/modal.html" import close_button, empty_state %}
 {% from "macros/menu.html" import more_button %}
 {% from "components/window_ui.html" import section_head %}
 
-{{ section_head('Linked SIEMs', 'server', client_siems | length, 'Manage SIEMs', 'edit-siems-modal', 'Link SIEM destinations, or remove them') }}
+{{ section_head('Linked SIEMs', 'server', client_siems | length, add='Add SIEM', target='add-siem-modal', menu_title='Link a SIEM, and one of its spaces, to this client') }}
 
 <div class="sys-section__body">
 {% if client_siems %}
@@ -42,56 +44,88 @@
         </div>
         <div class="relative flex-none">
             <div class="rh-more" data-more>
-                {{ more_button('Destination actions', title="Edit this destination's name, default index and card colour", attrs='name="Destination Actions"') }}
+                {{ more_button('Destination actions', title="Edit this destination's name, default index and card colour, or remove it from this client", attrs='name="Destination Actions"') }}
                 <div class="rh-more__menu" role="menu" hidden>
                     <button name="Edit Destination" type="button" role="menuitem" class="rh-more__item"
-                            data-click="clientSiems.toggleEdit" data-target="{{ edit_id }}">
+                            data-click="el.show" data-target="{{ edit_id }}">
                         {{ icon('pencil', '15') }}<span>Edit</span>
                     </button>
+                    <div class="rh-more__sep" role="separator"></div>
+                    {# One destination: this SIEM and this space, never the SIEM's other spaces. #}
+                    <button name="Remove Destination" type="button" role="menuitem" class="rh-more__item rh-more__item--danger"
+                            hx-delete="/api/management/clients/{{ client.id }}/siems/{{ s.id }}?space={{ s.space or 'default' }}"
+                            hx-target="#client-siems-section" hx-swap="innerHTML"
+                            data-confirm-title="Remove SIEM" data-confirm-label="Remove"
+                            hx-confirm="Remove {{ s.label }} ({{ s.name }}) from this client? Its rules leave this client's TIDE. Nothing changes in {{ 'Wazuh' if s.siem_type == 'wazuh' else 'Kibana' }}.">
+                        {{ icon('x', '15') }}<span>Remove</span>
+                    </button>
                 </div>
-            </div>
-            <div id="{{ edit_id }}" class="client-siem-edit-popover" style="display:none;" data-stop-click>
-                <form hx-post="/api/management/clients/{{ client.id }}/siems/{{ s.id }}/edit-destination"
-                      hx-target="#client-siems-section" hx-swap="innerHTML">
-                    <input type="hidden" name="space" value="{{ s.space or 'default' }}">
-                    <label class="form-label">Name</label>
-                    <input type="text" name="name" value="{{ s.name }}" class="form-input" required>
-                    {% if s.siem_type != 'wazuh' %}
-                    <label class="form-label mt-sm">Default index</label>
-                    <input type="text" name="default_index" value="{{ s.default_index or '' }}" class="form-input" placeholder="logs-*">
-                    {% else %}
-                    <input type="hidden" name="all_rules_shown" value="1">
-                    <label class="flex items-center gap-sm mt-sm">
-                        <input type="checkbox" name="all_rules" value="1"{% if s.all_rules %} checked{% endif %}> Include every Wazuh rule
-                    </label>
-                    <p class="form-hint">Off: the rules with an ATT&amp;CK technique, and your own. On: every rule Wazuh has, thousands more. Takes effect at the next sync.</p>
-                    {% endif %}
-                    <label class="form-label mt-sm">Card colour</label>
-                    {% if s.siem_type != 'wazuh' %}
-                    <label class="flex items-center gap-sm">
-                        <input type="checkbox" name="color_from_kibana" value="1"{% if s.color_from_kibana %} checked{% endif %}
-                               data-change="clientSiems.kibanaColor"> Match its colour in Kibana
-                    </label>
-                    <p class="form-hint">Its space's colour in Kibana, read now and at every sync. Pick a colour below to use your own instead.</p>
-                    {% endif %}
-                    <div class="client-siem-color-row{% if s.color_from_kibana %} client-siem-color-row--kibana{% endif %}">
-                        {% for c in destination_color_palette %}
-                        <button type="button" class="client-siem-swatch{% if (s.color or '') | lower == c | lower %} client-siem-swatch--selected{% endif %}"
-                                style="--swatch: {{ c }}" data-color="{{ c }}"
-                                title="{{ c }}" data-click="clientSiems.pickColor"></button>
-                        {% endfor %}
-                        <input type="color" name="color" value="{{ s.color or destination_color_palette[0] }}" class="client-siem-color-input" title="Custom colour">
-                    </div>
-                    <div class="flex justify-end gap-sm mt-ms">
-                        <button type="button" class="btn btn-secondary btn-sm" data-click="clientSiems.toggleEdit" data-target="{{ edit_id }}">Cancel</button>
-                        <button type="submit" class="btn btn-primary btn-sm">{{ icon('save', '12') }} Save</button>
-                    </div>
-                </form>
             </div>
         </div>
     </div>
     {% endfor %}
 </div>
+
+{# Each destination's Edit (its ⋮): its name, default index and card colour. Its SIEM and space stay. #}
+{% for s in client_siems | sort(attribute='name') %}
+{% set edit_id = 'siem-edit-' ~ loop.index %}
+<div name="Edit Siem Modal" id="{{ edit_id }}" class="modal-overlay" style="display:none;"
+     data-click="backdrop.hide">
+    <div class="modal-content modal-md">
+        <div class="modal-header">
+            <h3 class="modal-title">Edit SIEM</h3>
+            {{ close_button('name="Close Modal" data-click="el.hide" data-target="' ~ edit_id ~ '"') }}
+        </div>
+        <form name="Submit Siem Edit" hx-post="/api/management/clients/{{ client.id }}/siems/{{ s.id }}/edit-destination"
+              hx-target="#client-siems-section" hx-swap="innerHTML" class="stack gap-ms"
+              data-request-hides="{{ edit_id }}">
+            <input type="hidden" name="space" value="{{ s.space or 'default' }}">
+            <p class="rule-help">{{ s.label }}, {% if s.siem_type == 'wazuh' %}{{ 'all agents' if s.space == '*' else 'agent group ' ~ s.space }}{% else %}space {{ s.space or 'default' }}{% endif %}</p>
+            <div>
+                <label class="form-label" for="{{ edit_id }}-name">Name</label>
+                <input type="text" name="name" id="{{ edit_id }}-name" value="{{ s.name }}" class="form-input" required>
+            </div>
+            {% if s.siem_type != 'wazuh' %}
+            <div>
+                <label class="form-label" for="{{ edit_id }}-index">Default index</label>
+                <input type="text" name="default_index" id="{{ edit_id }}-index" value="{{ s.default_index or '' }}" class="form-input" placeholder="logs-*">
+            </div>
+            {% else %}
+            <div>
+                <input type="hidden" name="all_rules_shown" value="1">
+                <label class="flex items-center gap-sm">
+                    <input type="checkbox" name="all_rules" value="1"{% if s.all_rules %} checked{% endif %}> Include every Wazuh rule
+                </label>
+                <p class="form-hint">Off: the rules with an ATT&amp;CK technique, and your own. On: every rule Wazuh has, thousands more. Takes effect at the next sync.</p>
+            </div>
+            {% endif %}
+            <div>
+                <span class="form-label">Card colour</span>
+                {% if s.siem_type != 'wazuh' %}
+                <label class="flex items-center gap-sm">
+                    <input type="checkbox" name="color_from_kibana" value="1"{% if s.color_from_kibana %} checked{% endif %}
+                           data-change="clientSiems.kibanaColor"> Match its colour in Kibana
+                </label>
+                <p class="form-hint">Its space's colour in Kibana, read now and at every sync. Pick a colour below to use your own instead.</p>
+                {% endif %}
+                <div class="client-siem-color-row{% if s.color_from_kibana %} client-siem-color-row--kibana{% endif %}">
+                    {% for c in destination_color_palette %}
+                    <button type="button" class="client-siem-swatch{% if (s.color or '') | lower == c | lower %} client-siem-swatch--selected{% endif %}"
+                            style="--swatch: {{ c }}" data-color="{{ c }}"
+                            title="{{ c }}" data-click="clientSiems.pickColor"></button>
+                    {% endfor %}
+                    <input type="color" name="color" value="{{ s.color or destination_color_palette[0] }}" class="client-siem-color-input" title="Custom colour">
+                </div>
+            </div>
+            <div class="modal-actions">
+                <button name="Cancel" type="button" class="btn btn-secondary"
+                        data-click="el.hide" data-target="{{ edit_id }}">Cancel</button>
+                <button name="Save Destination" type="submit" class="btn btn-primary">Save</button>
+            </div>
+        </form>
+    </div>
+</div>
+{% endfor %}
 {% else %}
 {% call empty_state('server') %}
     <p>No SIEMs linked to this client yet.</p>
@@ -99,44 +133,22 @@
 {% endif %}
 </div>
 
-<!-- Edit SIEMs Modal -->
-<div name="Edit Siems Modal" id="edit-siems-modal" class="modal-overlay" style="display:none;"
+<!-- Add SIEM: link one SIEM and one of its spaces -->
+<div name="Add Siem Modal" id="add-siem-modal" class="modal-overlay" style="display:none;"
      data-click="backdrop.hide">
     <div class="modal-content modal-md">
         <div class="modal-header">
-            <h3 class="modal-title">Manage SIEMs — {{ client.name }}</h3>
+            <h3 class="modal-title">Add SIEM</h3>
             {{ close_button('name="Close Modal"
-                    data-click="el.hide" data-target="edit-siems-modal"') }}
+                    data-click="el.hide" data-target="add-siem-modal"') }}
         </div>
-        <div class="stack gap-md">
-            <!-- Current SIEMs with remove -->
-            {% if client_siems %}
+        {% if available_siems is defined and available_siems %}
+        <form name="Submit Siems" hx-post="/api/management/clients/{{ client.id }}/siems"
+              hx-target="#client-siems-section" hx-swap="innerHTML"
+              class="stack gap-ms"
+              data-request-hides="add-siem-modal">
             <div>
-                <label class="form-label">Current SIEMs</label>
-                <div class="stack gap-xs">
-                    {% for s in client_siems %}
-                    <div class="u-bg-surface list-row list-row--plain">
-                        <span>{{ s.label }} <span class="badge badge-muted fs-2xs">{{ s.name }}</span></span>
-                        <button name="Remove" class="btn btn-ghost btn-sm text-danger btn-xs"
-                                hx-delete="/api/management/clients/{{ client.id }}/siems/{{ s.id }}?space={{ s.space or 'default' }}"
-                                hx-target="#client-siems-section" hx-swap="innerHTML"
-                                hx-confirm="Unlink '{{ s.label }}' ({{ s.name }}) from this client?"
-                               >
-                            {{ icon('x', '12') }} Remove
-                        </button>
-                    </div>
-                    {% endfor %}
-                </div>
-            </div>
-            {% endif %}
-            <!-- Add SIEM form -->
-            {% if available_siems is defined and available_siems %}
-            <hr class="divider-line">
-            <form name="Submit Siems" hx-post="/api/management/clients/{{ client.id }}/siems"
-                  hx-target="#client-siems-section" hx-swap="innerHTML"
-                  class="stack gap-ms"
-                  data-request-hides="edit-siems-modal">
-                <label class="form-label">Add SIEM</label>
+                <label class="form-label" for="add-siem-select">SIEM</label>
                 <select name="siem_id" class="form-input" required id="add-siem-select"
                         data-change="clientSiems.addSiem">
                     <option value="" disabled selected>Select a SIEM&hellip;</option>
@@ -144,76 +156,85 @@
                     <option value="{{ si.id }}" data-siem-type="{{ si.siem_type }}">{{ si.label }} ({{ si.siem_type }})</option>
                     {% endfor %}
                 </select>
-                <div>
-                    <label class="form-label">
-                        Name this destination (e.g. "Legacy Prod", "New SIEM Prod", "QA Sandbox")
-                    </label>
-                    <input type="text" name="name" class="form-input" placeholder="Production" required>
-                </div>
-                <div id="siem-space-field" style="display:none;">
-                    <label class="form-label" data-space-label="elastic">
-                        Kibana space id (NOT the name above -- this is the actual space in Kibana).
-                        Leave blank for Kibana's built-in <code>default</code> space.
-                    </label>
-                    <label class="form-label" data-space-label="wazuh" hidden>
-                        Wazuh agent group: the client sees only these agents' data. Leave blank, or
-                        use <code>*</code>, for every agent.
-                    </label>
-                    <input type="text" name="space" id="add-siem-space-input"
-                           class="form-input"
-                           placeholder="default"
-                           list="">
-                    <small id="add-siem-space-hint"
-                           class="block mt-xs fs-xs text-muted"></small>
-                    {# One <datalist> per SIEM so each SIEM only offers its
-                       own spaces (CLAUDE.md §8.2 guarantee 1). The input's
-                       ``list`` attribute is rewritten in JS when the SIEM
-                       dropdown changes; the rule-count hint below also
-                       updates from the same per-SIEM map. #}
-                    {% if siem_spaces_by_id is defined and siem_spaces_by_id %}
-                        {% for sid, spaces in siem_spaces_by_id.items() %}
-                        <datalist id="known-spaces-{{ sid }}">
-                            {% for ks in spaces %}
-                            {% set _rc = (siem_space_counts.get(sid, {}) if siem_space_counts is defined else {}).get(ks, {}) %}
-                            <option value="{{ ks }}"{% if _rc %} label="{{ _rc.total }} rule{{ 's' if _rc.total != 1 else '' }}"{% endif %}>{{ ks }}</option>
-                            {% endfor %}
-                        </datalist>
-                        {% endfor %}
-                    {% endif %}
-                </div>
-                <div id="add-siem-index-field">
-                    <label class="form-label">
-                        Default index pattern (optional)
-                    </label>
-                    <input type="text" name="default_index" class="form-input" placeholder="logs-*">
-                </div>
-                <div>
-                    <label class="form-label">Card colour</label>
-                    {# Ticked by default: a new destination takes its space's colour in Kibana; the free
-                       colour picked below stands for a Wazuh manager, or until Kibana answers. #}
-                    <div id="add-siem-kibana-color">
-                        <label class="flex items-center gap-sm">
-                            <input type="checkbox" name="color_from_kibana" value="1" checked data-change="clientSiems.kibanaColor"> Match its colour in Kibana
-                        </label>
-                        <p class="form-hint">Its space's colour in Kibana, read now and at every sync. Pick a colour below to use your own instead.</p>
-                    </div>
-                    <div class="client-siem-color-row client-siem-color-row--kibana">
-                        {% for c in destination_color_palette %}
-                        <button type="button" class="client-siem-swatch{% if c | lower == next_free_color | lower %} client-siem-swatch--selected{% endif %}"
-                                style="--swatch: {{ c }}" data-color="{{ c }}"
-                                title="{{ c }}" data-click="clientSiems.pickColor"></button>
-                        {% endfor %}
-                        <input type="color" name="color" value="{{ next_free_color }}" class="client-siem-color-input" title="Custom colour">
-                    </div>
-                </div>
-                <button name="Link SIEM" type="submit" class="btn btn-primary btn-sm">{{ icon('plus', '14') }} Link SIEM</button>
-            </form>
-            {% endif %}
-            <div class="modal-actions">
-                <button name="Close Modal" type="button" class="btn btn-secondary"
-                        data-click="el.hide" data-target="edit-siems-modal">Close</button>
             </div>
+            <div>
+                <label class="form-label" for="add-siem-name">
+                    Name this destination (e.g. "Legacy Prod", "New SIEM Prod", "QA Sandbox")
+                </label>
+                <input type="text" name="name" id="add-siem-name" class="form-input" placeholder="Production" required>
+            </div>
+            <div id="siem-space-field" style="display:none;">
+                <label class="form-label" data-space-label="elastic" for="add-siem-space-input">
+                    Kibana space id (NOT the name above -- this is the actual space in Kibana).
+                    Leave blank for Kibana's built-in <code>default</code> space.
+                </label>
+                <label class="form-label" data-space-label="wazuh" for="add-siem-space-input" hidden>
+                    Wazuh agent group: the client sees only these agents' data. Leave blank, or
+                    use <code>*</code>, for every agent.
+                </label>
+                <input type="text" name="space" id="add-siem-space-input"
+                       class="form-input"
+                       placeholder="default"
+                       list="">
+                <small id="add-siem-space-hint"
+                       class="block mt-xs fs-xs text-muted"></small>
+                {# One <datalist> per SIEM so each SIEM only offers its
+                   own spaces (CLAUDE.md §6 guarantee 1). The input's
+                   ``list`` attribute is rewritten in JS when the SIEM
+                   dropdown changes; the rule-count hint below also
+                   updates from the same per-SIEM map. #}
+                {% if siem_spaces_by_id is defined and siem_spaces_by_id %}
+                    {% for sid, spaces in siem_spaces_by_id.items() %}
+                    <datalist id="known-spaces-{{ sid }}">
+                        {% for ks in spaces %}
+                        {% set _rc = (siem_space_counts.get(sid, {}) if siem_space_counts is defined else {}).get(ks, {}) %}
+                        <option value="{{ ks }}"{% if _rc %} label="{{ _rc.total }} rule{{ 's' if _rc.total != 1 else '' }}"{% endif %}>{{ ks }}</option>
+                        {% endfor %}
+                    </datalist>
+                    {% endfor %}
+                {% endif %}
+            </div>
+            <div id="add-siem-index-field">
+                <label class="form-label" for="add-siem-index">
+                    Default index pattern (optional)
+                </label>
+                <input type="text" name="default_index" id="add-siem-index" class="form-input" placeholder="logs-*">
+            </div>
+            <div>
+                <span class="form-label">Card colour</span>
+                {# Ticked by default: a new destination takes its space's colour in Kibana; the free
+                   colour picked below stands for a Wazuh manager, or until Kibana answers. #}
+                <div id="add-siem-kibana-color">
+                    <label class="flex items-center gap-sm">
+                        <input type="checkbox" name="color_from_kibana" value="1" checked data-change="clientSiems.kibanaColor"> Match its colour in Kibana
+                    </label>
+                    <p class="form-hint">Its space's colour in Kibana, read now and at every sync. Pick a colour below to use your own instead.</p>
+                </div>
+                <div class="client-siem-color-row client-siem-color-row--kibana">
+                    {% for c in destination_color_palette %}
+                    <button type="button" class="client-siem-swatch{% if c | lower == next_free_color | lower %} client-siem-swatch--selected{% endif %}"
+                            style="--swatch: {{ c }}" data-color="{{ c }}"
+                            title="{{ c }}" data-click="clientSiems.pickColor"></button>
+                    {% endfor %}
+                    <input type="color" name="color" value="{{ next_free_color }}" class="client-siem-color-input" title="Custom colour">
+                </div>
+            </div>
+            <div class="modal-actions">
+                <button name="Cancel" type="button" class="btn btn-secondary"
+                        data-click="el.hide" data-target="add-siem-modal">Cancel</button>
+                <button name="Link SIEM" type="submit" class="btn btn-primary">{{ icon('plus', '15') }} Add SIEM</button>
+            </div>
+        </form>
+        {% else %}
+        <p class="rm-empty">
+            No SIEM has been set up. A super admin adds one in
+            <a name="Integrations" href="/settings/management#mgmt-integrations" class="text-primary">Management &rsaquo; Integrations</a>.
+        </p>
+        <div class="modal-actions">
+            <button name="Close Modal" type="button" class="btn btn-secondary"
+                    data-click="el.hide" data-target="add-siem-modal">Close</button>
         </div>
+        {% endif %}
     </div>
 </div>
 

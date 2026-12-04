@@ -85,7 +85,7 @@
             <span class="client-list-item__title cursor-default mono">{{ w.pattern }}</span>
             <span class="badge badge-muted fs-xs">{{ w.siem }}</span>
             <span class="client-list-item__meta">{{ w.expected }}</span>
-            <span class="client-list-item__meta" title="{{ w.note }}">Set by {{ w.by }} on {{ w.at.strftime('%Y-%m-%d') if w.at else '—' }}{% if w.note %}: {{ w.note | truncate(80, end='…') }}{% endif %}</span>
+            <span class="client-list-item__meta" title="{{ w.note }}">Set by {{ w.by }}{% if w.at %} on {{ w.at.strftime('%Y-%m-%d') }}{% endif %}{% if w.note %}: {{ w.note | truncate(80, end='…') }}{% endif %}</span>
         </div>
         <button name="Use The Client's Window" type="button" class="btn btn-secondary btn-sm flex-none"
                 hx-post="/api/management/clients/{{ client.id }}/data-window/remove"

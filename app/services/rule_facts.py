@@ -41,8 +41,9 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 logger = logging.getLogger(__name__)
 
 # 2: rule_field_results, rule_updated, rule_severity; 3: rule_match_key's index_key; 4: what changes though
-# the rule doesn't is kept in its columns only (KEPT), and rule_content_hash is of the JSON as stored
-FACTS_VERSION = 4
+# the rule doesn't is kept in its columns only (KEPT), and rule_content_hash is of the JSON as stored;
+# 5: a Wazuh rule's rule_severity is the band of its level (its JSON has no severity)
+FACTS_VERSION = 5
 
 # (column, DuckDB type, pandas dtype). Lists and objects are kept as JSON text, as the readers had
 # them from the JSON.
@@ -68,7 +69,7 @@ COLUMNS: Tuple[Tuple[str, str, str], ...] = (
     ("score_detail", "VARCHAR", "string"),             # TIDE's score breakdown (moved out of raw_data)
     ("rule_field_results", "VARCHAR", "string"),       # $.results as JSON: TIDE's field check lines
     ("rule_updated", "VARCHAR", "string"),             # $.updated_at, as Kibana wrote it
-    ("rule_severity", "VARCHAR", "string"),            # $.severity, as the JSON has it (a Wazuh rule's has none)
+    ("rule_severity", "VARCHAR", "string"),            # $.severity; a Wazuh rule's, the band of its $.level
     ("rule_search_time", "BIGINT", "Int64"),           # $.search_time: the search time (ms) its score was worked out on
 )
 NAMES = tuple(c for c, _t, _d in COLUMNS)
@@ -246,6 +247,16 @@ def whole(raw: Dict[str, Any], row: Any) -> Dict[str, Any]:
     return {**raw, **back} if back else raw
 
 
+def _severity(raw: Dict[str, Any]) -> Optional[str]:
+    """A rule's severity: Kibana's, or for a Wazuh rule, whose JSON has a level and no severity, the band
+    of that level, as TIDE shows it everywhere else."""
+    from app.services import wazuh
+    given = _text(raw.get("severity"))
+    if given or raw.get("type") != wazuh.RULE_TYPE:
+        return given
+    return wazuh.severity(raw.get("level"))
+
+
 def facts(raw: Any) -> Dict[str, Any]:
     """Every fact (:data:`FACT_NAMES`) of one rule, from its JSON (a dict, or its text), stored or whole."""
     if isinstance(raw, str):
@@ -273,7 +284,7 @@ def facts(raw: Any) -> Dict[str, Any]:
         "rule_tags": _json(raw.get("tags")),
         "rule_match_key": match_key(raw),
         "rule_updated": _text(raw.get("updated_at")),
-        "rule_severity": _text(raw.get("severity")),
+        "rule_severity": _severity(raw),
     }
 
 

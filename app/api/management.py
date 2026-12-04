@@ -16,7 +16,8 @@ import requests as http_requests
 from fastapi import APIRouter, Request, Form, File, UploadFile
 from fastapi.responses import HTMLResponse, Response
 
-from app.services.icons import (close_button as _close_button, icon as _icon, icon_text as _icon_text,
+from app.services.icons import (icon as _icon, icon_text as _icon_text, NO_VALUE as _NO_VALUE, or_dash as _or_dash,
+                                templates_env as _templates_env,
                                 empty_state as _empty_state, more_button as _more_button)
 from app.api.deps import (DbDep, ClientAdmin, RequireAdmin, RequireSuperadmin, ActiveClient, admin_client_ids,
                           can_manage_user, require_client_member, require_manageable_user)
@@ -253,21 +254,12 @@ async def mgmt_create_user(request: Request, db: DbDep, user: RequireAdmin, clie
     # from the Client Detail page.
 
     if not username or not password:
-        return HTMLResponse(
-            '<div hx-swap-oob="afterbegin:#toast-container">'
-            '<div class="toast toast-warning">Username and password are required.</div></div>'
-        )
+        return _toast_only("Username and password are required.")
     if len(password) < 8:
-        return HTMLResponse(
-            '<div hx-swap-oob="afterbegin:#toast-container">'
-            '<div class="toast toast-warning">Password must be at least 8 characters.</div></div>'
-        )
+        return _toast_only("Password must be at least 8 characters.")
     existing = db.get_user_by_username(username)
     if existing:
-        return HTMLResponse(
-            '<div hx-swap-oob="afterbegin:#toast-container">'
-            '<div class="toast toast-warning">Username already exists.</div></div>'
-        )
+        return _toast_only("Username already exists.")
 
     import bcrypt
     pw_hash = bcrypt.hashpw(password.encode(), bcrypt.gensalt()).decode()
@@ -276,11 +268,8 @@ async def mgmt_create_user(request: Request, db: DbDep, user: RequireAdmin, clie
     db.assign_user_to_client(uid, client_id, is_default=True)
     audit_admin("user_create", user, target_id=uid, target_username=username, client=client_id, roles=[])
 
-    html = _refresh_users_tab(db, user=user, client_id=client_id)
-    return HTMLResponse(
-        f'<div hx-swap-oob="afterbegin:#toast-container">'
-        f'<div class="toast toast-success">User \'{_esc(username)}\' created. Assign roles from the client detail page.</div></div>{html}'
-    )
+    return HTMLResponse(_refresh_users_tab(db, user=user, client_id=client_id) + _toast_oob(
+        f"Added {username}. Give them roles on the client's page, under Users."))
 
 
 @router.post("/users/{user_id}/roles", response_class=HTMLResponse)
@@ -885,7 +874,7 @@ def remove_gitlab_project(request: Request, client_id: str, link_id: str, db: Db
     if not link or not db.delete_client_gitlab_project(client_id, link_id):
         return _render_client_gitlab(request, client_id, db, "That GitLab project is no longer linked.", "danger")
     audit_admin("gitlab_project_unlinked", user, client=client_id, project=link["project"])
-    return _render_client_gitlab(request, client_id, db, f"Unlinked {link['project']}. Nothing changed in GitLab.")
+    return _render_client_gitlab(request, client_id, db, f"Removed {link['project']} from this client. Nothing changed in GitLab.")
 
 
 # ---------------------------------------------------------------------------
@@ -1594,7 +1583,7 @@ async def link_siem_to_client(request: Request, client_id: str, db: DbDep, user:
         _distribute_rules_to_tenants()
     except Exception as exc:
         logger.warning(f"rule redistribution after SIEM link failed: {exc}")
-    return _render_client_siems_partial(client_id, db, toast="SIEM linked successfully.", warning=warning)
+    return _render_client_siems_partial(client_id, db, toast="SIEM added.", warning=warning)
 
 
 @router.post("/clients/{client_id}/siems/{siem_id}/default-index", response_class=HTMLResponse)
@@ -1705,41 +1694,7 @@ def unlink_siem_from_client(request: Request, client_id: str, siem_id: str,
     """Unlink a SIEM from a client: one destination when ``?space=`` is given, else every space of
     the SIEM, with its rules removed from the client's TIDE (``db.unlink_destination``)."""
     db.unlink_destination(client_id, siem_id, space=request.query_params.get("space"), actor=user.username)
-    return _render_client_siems_partial(client_id, db, toast="SIEM unlinked.")
-
-
-# ---------------------------------------------------------------------------
-# Client-System assignment (from client detail page)
-# ---------------------------------------------------------------------------
-
-@router.post("/clients/{client_id}/systems", response_class=HTMLResponse)
-async def assign_system_to_client(request: Request, client_id: str, db: DbDep, user: ClientAdmin):
-    """Assign an existing system to a client."""
-    from app.inventory_engine import assign_system_to_client as _assign
-    form = await request.form()
-    system_id = str(form.get("system_id", "")).strip()
-    if not system_id:
-        return HTMLResponse("")
-    try:
-        result = _assign(system_id, client_id)
-        if not result:
-            return _render_client_systems_partial(client_id, db, toast="System not found.")
-    except ValueError as e:
-        return _render_client_systems_partial(client_id, db, toast=str(e))
-    logger.info(f"System {system_label(system_id)} assigned to client {client_label(client_id)} by {user.username}")
-    return _render_client_systems_partial(client_id, db, toast="System assigned.")
-
-
-@router.delete("/clients/{client_id}/systems/{system_id}", response_class=HTMLResponse)
-def remove_system_from_client(request: Request, client_id: str, system_id: str,
-                              db: DbDep, user: ClientAdmin):
-    """Remove a system from a client (reassign to default)."""
-    from app.inventory_engine import unassign_system_from_client as _unassign
-    default_cid = db.get_default_client_id()
-    named = system_label(system_id, client_id)
-    _unassign(system_id, client_id, default_client_id=default_cid)
-    logger.info(f"System {named} removed from client {client_label(client_id)} by {user.username}")
-    return _render_client_systems_partial(client_id, db, toast="System removed.")
+    return _render_client_siems_partial(client_id, db, toast="SIEM removed from this client.")
 
 
 # ---------------------------------------------------------------------------
@@ -1903,35 +1858,25 @@ def move_status(task_id: str, user: RequireAdmin, client_id: str = "", db: DbDep
 
 
 # ---------------------------------------------------------------------------
-# Client-Baseline assignment (from client detail page)
+# A client's baseline templates (from client detail page)
 # ---------------------------------------------------------------------------
 
-@router.post("/clients/{client_id}/baselines", response_class=HTMLResponse)
-async def assign_baseline_to_client(request: Request, client_id: str, db: DbDep, user: ClientAdmin):
-    """Assign an existing baseline to a client."""
-    from app.inventory_engine import assign_baseline_to_client as _assign
-    form = await request.form()
-    baseline_id = str(form.get("baseline_id", "")).strip()
-    if not baseline_id:
-        return HTMLResponse("")
-    try:
-        _assign(baseline_id, client_id)
-    except ValueError as e:
-        return _render_client_baselines_partial(client_id, db, user, toast=str(e))
-    logger.info(f"Baseline {baseline_label(baseline_id)} assigned to client {client_label(client_id)} by {user.username}")
-    return _render_client_baselines_partial(client_id, db, user, toast="Baseline assigned.")
-
-
 @router.delete("/clients/{client_id}/baselines/{baseline_id}", response_class=HTMLResponse)
-def remove_baseline_from_client(request: Request, client_id: str, baseline_id: str,
-                                db: DbDep, user: ClientAdmin):
-    """Remove a baseline from a client (reassign to default)."""
-    from app.inventory_engine import unassign_baseline_from_client as _unassign
-    default_cid = db.get_default_client_id()
+def delete_client_baseline(request: Request, client_id: str, baseline_id: str,
+                           db: DbDep, user: ClientAdmin):
+    """Delete one of this client's templates, as the Baselines page does. Systems it was applied
+    to keep their own copies."""
+    from app.inventory_engine import delete_playbook, get_template
+    from app.services.tenant_manager import tenant_context_for
     named = baseline_label(baseline_id, client_id)
-    _unassign(baseline_id, client_id, default_client_id=default_cid)
-    logger.info(f"Baseline {named} removed from client {client_label(client_id)} by {user.username}")
-    return _render_client_baselines_partial(client_id, db, user, toast="Baseline removed.")
+    with tenant_context_for(client_id):
+        template = get_template(baseline_id, client_id=client_id)
+        deleted = bool(template) and delete_playbook(baseline_id, client_id=client_id, actor=user.username)
+    if not deleted:
+        return _render_client_baselines_partial(
+            client_id, db, user, toast="Could not delete the template: it is no longer here.", level="warning")
+    logger.info(f"Baseline {named} deleted from client {client_label(client_id)} by {user.username}")
+    return _render_client_baselines_partial(client_id, db, user, toast=f"Deleted the template {template.name}.")
 
 
 # ---------------------------------------------------------------------------
@@ -1973,7 +1918,7 @@ async def clone_baseline(request: Request, client_id: str,
     baseline_id = str(form.get("baseline_id", "")).strip()
     if not source_client_id or not baseline_id:
         return _render_client_baselines_partial(
-            client_id, db, user, toast="Missing source client or baseline.")
+            client_id, db, user, toast="Choose a client and one of its templates.", level="warning")
     try:
         result = clone_baseline_cross_tenant(
             source_client_id=source_client_id,
@@ -1981,14 +1926,15 @@ async def clone_baseline(request: Request, client_id: str,
             baseline_id=baseline_id,
         )
     except ValueError as e:
-        return _render_client_baselines_partial(client_id, db, user, toast=str(e))
+        return _render_client_baselines_partial(
+            client_id, db, user, toast=f"Could not clone the template: {e}", level="warning")
     logger.info(
         f"Baseline '{result['name']}' cloned into client {client_label(client_id)} "
         f"by {user.username} ({result['steps']} steps)"
     )
     return _render_client_baselines_partial(
         client_id, db, user,
-        toast=f"Cloned '{result['name']}' ({result['steps']} steps).",
+        toast=f"Cloned {result['name']} ({result['steps']} techniques).",
     )
 
 
@@ -2362,7 +2308,7 @@ async def save_client_outcomes(request: Request, client_id: str, db: DbDep, user
         data[part] = dict(zip(form.getlist(f"{part}_value"), form.getlist(f"{part}_outcome")))
     rule_outcomes.save_mapping(db, client_id, data)
     logger.info("Client %s outcome mappings saved by %s: %s", client_label(client_id), user.username, rule_outcomes.parse(data))
-    return _render_client_outcomes(request, db, client_id, message="Saved. They apply from the next sync.")
+    return _render_client_outcomes(request, db, client_id, message="Saved. They apply from the next time the checks run.")
 
 
 @router.post("/clients/{client_id}/scoring/reset", response_class=HTMLResponse)
@@ -2380,43 +2326,69 @@ async def reset_client_scoring(request: Request, client_id: str, db: DbDep, user
 # Client-User assignment (from client detail page)
 # ---------------------------------------------------------------------------
 
+def add_users_to_client(db, actor, client_id: str, targets: list, roles: list) -> tuple:
+    """Put each of ``targets`` (users rows) on the client with ``roles``, each one audited as a
+    membership change. Someone already on it is left as they are, roles included. Returns the
+    usernames (added, already there)."""
+    on = {u["id"] for u in db.get_client_users(client_id)}
+    added, already = [], []
+    for target in targets:
+        user_id = target["id"]
+        if user_id in on:
+            already.append(target["username"])
+            continue
+        db.assign_user_to_client(user_id, client_id)
+        if roles:
+            db.set_user_roles(user_id, roles, client_id=client_id, grant_support=actor.is_superadmin)
+        audit_admin("client_membership", actor, target_id=user_id, added=[client_id], removed=[],
+                    roles=db.get_user_roles(user_id, client_id=client_id))
+        on.add(user_id)
+        added.append(target["username"])
+    if added:
+        logger.info(f"{len(added)} user(s) assigned to client {client_label(client_id)} "
+                    f"(roles={', '.join(roles) or 'none'}) by {actor.username}: {', '.join(added)}")
+    return added, already
+
+
+def added_summary(added: list, already: list, unknown: list = (), where: str = "") -> str:
+    """What adding several people did, in a sentence each: how many were added (``where``: " to
+    Acme"), who was there already, and the usernames that are nobody's."""
+    parts = []
+    if added:
+        parts.append(f"Added {added[0] if len(added) == 1 else f'{len(added)} users'}{where}.")
+    if already:
+        parts.append(f"{already[0]} was on it already." if len(already) == 1
+                     else f"{len(already)} were on it already.")
+    if unknown:
+        names = ", ".join(f"'{n}'" for n in unknown)
+        parts.append(f"There is no user named {names}." if len(unknown) == 1 else f"There are no users named {names}.")
+    return " ".join(parts)
+
+
 @router.post("/clients/{client_id}/users", response_class=HTMLResponse)
 async def assign_user_to_client(request: Request, client_id: str, db: DbDep, user: ClientAdmin):
-    """Assign a user to a client, optionally with tenant-scoped roles (several allowed). A super admin
-    picks the user from a list; a client admin types their exact username, so users on other clients
-    aren't listed to them."""
+    """Add users to a client, with the roles ticked (the same for all of them). A super admin ticks
+    them in a list; a client admin types their exact usernames, so users on other clients aren't
+    listed to them. Someone already on the client keeps the roles they have."""
+    import re
     form = await request.form()
-    username = str(form.get("username", "")).strip()
-    picked = str(form.get("user_id", "")).strip()
-    target = db.get_user_by_username(username) if username else (db.get_user_by_id(picked) if picked else None)
+    typed = [n for n in re.split(r"[\s,;]+", " ".join(str(v) for v in form.getlist("usernames") + form.getlist("username"))) if n]
     roles = [r for r in form.getlist("roles") if r]
-    if not target:
-        return _render_client_users_partial(
-            client_id, db, viewer=user, toast_level="warning",
-            toast=f"There is no user named '{username}'." if username else "Choose a user.")
-    user_id = target["id"]
-    db.assign_user_to_client(user_id, client_id)
-    if roles:
-        db.set_user_roles(user_id, roles, client_id=client_id, grant_support=user.is_superadmin)
-    audit_admin("client_membership", user, target_id=user_id, added=[client_id], removed=[],
-                roles=db.get_user_roles(user_id, client_id=client_id))
-    logger.info(
-        f"User {user_label(user_id)} assigned to client {client_label(client_id)} "
-        f"(roles={', '.join(roles) or 'none'}) by {user.username}"
-    )
-    return _render_client_users_partial(client_id, db, toast="User assigned.", viewer=user)
-
-
-@router.get("/clients/{client_id}/assign-roles", response_class=HTMLResponse)
-def assign_user_roles(request: Request, client_id: str, db: DbDep, user: ClientAdmin,
-                      user_id: str = "", username: str = ""):
-    """Manage users › Assign user's role boxes for the user picked (or typed): the starting role Keycloak's
-    Role mapping gives them ticked (#133), else Analyst."""
-    target = db.get_user_by_id(user_id) if user_id else db.get_user_by_username(username.strip()) if username else None
-    start = db.keycloak_defaults().get(target["id"], []) if target else []
-    return request.app.state.templates.TemplateResponse(request, "partials/client_assign_roles.html", {
-        "client": {"id": client_id}, "all_roles": db.get_all_roles(), "checked": start or ["ANALYST"],
-        "may_support": user.is_superadmin})
+    targets, unknown, seen = [], [], set()
+    for found, name in ([(db.get_user_by_id(str(i)), None) for i in form.getlist("user_id") if str(i).strip()]
+                        + [(db.get_user_by_username(n), n) for n in typed]):
+        if not found:
+            if name:
+                unknown.append(name)
+        elif found["id"] not in seen:
+            seen.add(found["id"])
+            targets.append(found)
+    if not targets and not unknown:
+        return _render_client_users_partial(client_id, db, viewer=user, toast_level="warning",
+                                            toast="Choose at least one user.")
+    added, already = add_users_to_client(db, user, client_id, targets, roles)
+    return _render_client_users_partial(client_id, db, viewer=user, toast=added_summary(added, already, unknown),
+                                        toast_level="success" if added else "warning")
 
 
 @router.get("/clients/{client_id}/users/{user_id}/roles", response_class=HTMLResponse)
@@ -2575,6 +2547,50 @@ async def update_user_clients(request: Request, user_id: str, db: DbDep, user: R
 
 
 # ---------------------------------------------------------------------------
+# Users' bulk bar: add everyone ticked to a client
+# ---------------------------------------------------------------------------
+
+def _bulk_targets(db, user, ids) -> list:
+    """The users ticked that this admin may see (as Users lists them), by username. An id that is
+    nobody's, or belongs to someone on none of the clients they administer, is left out."""
+    found = [u for u in (db.get_user_by_id(str(i)) for i in dict.fromkeys(ids)) if u]
+    return sorted(_filter_users_for_admin(db, user, found), key=lambda u: u["username"].lower())
+
+
+def _bulk_done(db, user, message: str, kind: str = "success") -> HTMLResponse:
+    """A bulk action's answer: its dialog closes, Users is drawn again and a toast says what happened."""
+    return HTMLResponse('<div id="modal-container" hx-swap-oob="innerHTML"></div>' + _refresh_users_tab(db, user=user)
+                        + _toast_oob(message, kind))
+
+
+@router.post("/users/bulk/dialog", response_class=HTMLResponse)
+async def users_bulk_dialog(request: Request, db: DbDep, user: RequireAdmin):
+    """Add to client…: the dialog for the users ticked, offering the clients this admin may put people on."""
+    form = await request.form()
+    targets = _bulk_targets(db, user, form.getlist("user_id"))
+    names = [t["username"] for t in targets]
+    return request.app.state.templates.TemplateResponse(request, "components/users_bulk_dialog.html", {
+        "targets": targets, "shown": names[:5], "more": max(0, len(names) - 5),
+        "clients": _clients_for_admin(db, user), "client": {"id": "bulk"}, "all_roles": db.get_all_roles(),
+        "checked": ["ANALYST"], "may_support": user.is_superadmin})
+
+
+@router.post("/users/bulk/add-to-client", response_class=HTMLResponse)
+async def users_bulk_add_to_client(request: Request, db: DbDep, user: RequireAdmin):
+    """Put everyone ticked on one client with the roles ticked. Someone already on it keeps their roles."""
+    form = await request.form()
+    client_id = str(form.get("client_id", "")).strip()
+    targets = _bulk_targets(db, user, form.getlist("user_id"))
+    client = next((c for c in _clients_for_admin(db, user) if c["id"] == client_id), None)
+    if not client:
+        return _toast_only("Choose a client.")
+    if not targets:
+        return _toast_only("Tick at least one user.")
+    added, already = add_users_to_client(db, user, client_id, targets, [r for r in form.getlist("roles") if r])
+    return _bulk_done(db, user, added_summary(added, already, where=f" to {client['name']}"), "success" if added else "warning")
+
+
+# ---------------------------------------------------------------------------
 # HTML renderers (inline partials)
 # ---------------------------------------------------------------------------
 
@@ -2700,31 +2716,13 @@ def _card_menu(kind: str, test: str, edit: str, delete: str, extra: str = "") ->
                  + extra + _MENU_SEP + _menu_item("Delete", "trash-2", "Delete", delete, True))
 
 
-def _user_menu(u: dict, manage: bool, is_self: bool) -> str:
-    """A user's ⋮ in Settings → Users: Clients (how many: which they are on, in a dialog), then, for a
-    user you may manage (deps.can_manage_user) who isn't you, Reset password (a TIDE account's: Keycloak
-    holds a single sign-on account's) and Delete."""
-    uid, name = u["id"], _esc(u["username"])
-    items = _menu_item("Clients", "users", f"Clients ({len(u.get('_client_ids') or [])})",
-                       f'hx-get="/api/management/users/{uid}/clients" hx-target="#modal-container" hx-swap="innerHTML"')
-    if manage and not is_self:
-        if (u.get("auth_provider") or "local").lower() == "local":
-            items += _MENU_SEP + _menu_item("Reset password", "key", "Reset password",
-                                            f'hx-get="/api/settings/users/{uid}/reset-password" '
-                                            f'hx-target="#modal-container" hx-swap="innerHTML"')
-        items += _MENU_SEP + _menu_item("Delete", "trash-2", "Delete",
-                                        f'hx-delete="/api/management/users/{uid}" hx-target="#management-content" '
-                                        f'hx-swap="innerHTML" hx-confirm="Delete user {name}?"', True)
-    return _menu("User", "Their clients, password, or delete them", items)
-
-
 def _test_attrs(kind: str, item_id: str, target_id: str) -> str:
     """Test connection's attributes: the test runs server-side and keeps its status (the card's pill)."""
     return f'hx-post="/api/management/{kind}/{item_id}/test" hx-target="#{target_id}" hx-swap="outerHTML"'
 
 
 def _render_clients_tab(clients: list) -> str:
-    """Render the Clients tab as system-card style cards with View Details."""
+    """The Clients tab: a card per client, as a system's card; its name opens the client."""
     from html import escape
     count = len(clients)
     cards = ""
@@ -2738,7 +2736,6 @@ def _render_clients_tab(clients: list) -> str:
         name_esc = escape(c["name"])
         slug_esc = escape(c["slug"])
         desc_esc = escape(c.get("description") or "")
-        created = c["created_at"].strftime('%Y-%m-%d') if c.get("created_at") else "N/A"
 
         # Badge top-right
         if c.get("is_default"):
@@ -2747,15 +2744,6 @@ def _render_clients_tab(clients: list) -> str:
             badge_html = '<span class="badge badge-warning">No SIEMs</span>'
         else:
             badge_html = f'<span class="badge badge-success">{siem_count} SIEM{"s" if siem_count != 1 else ""}</span>'
-
-        # SIEM type pills for footer
-        from app.services.database import get_database_service
-        _db = get_database_service()
-        client_siems = _db.get_client_siems(cid)
-        siem_pills = " ".join(
-            f'<span class="badge badge-muted">{escape(cs["label"])}</span>'
-            for cs in client_siems
-        ) or '<span class="text-secondary text-sm">No SIEMs linked</span>'
 
         cards += f'''
         <div class="system-card">
@@ -2786,7 +2774,6 @@ def _render_clients_tab(clients: list) -> str:
                     {baseline_count} baseline{"s" if baseline_count != 1 else ""}
                 </span>
             </div>
-            <a href="/clients/{cid}" class="btn btn-secondary btn-sm btn-block">Manage assets &rarr;</a>
         </div>'''
 
     empty = ""
@@ -2961,15 +2948,15 @@ def _siem_card(s: dict) -> str:
         rows = (("Manager API", w["manager_url"], w["api_user"]), ("Indexer", w["indexer_url"], w["indexer_user"]))
         urls_html = "".join(
             f'<span class="text-secondary">{name}</span>'
-            f'<span class="mono-ellipsis" title="Signs in as {escape(who)}">{escape(url or "-")}</span>'
+            f'<span class="mono-ellipsis" title="Signs in as {escape(who)}">{_or_dash(url)}</span>'
             for name, url, who in rows)
         type_attrs = (f'data-manager-url="{escape(w["manager_url"])}" data-api-user="{escape(w["api_user"])}" '
                       f'data-indexer-url="{escape(w["indexer_url"])}" data-indexer-user="{escape(w["indexer_user"])}" ')
     else:
         urls_html = (f'<span class="text-secondary">Elasticsearch</span>'
-                     f'<span class="mono-ellipsis">{escape(s.get("elasticsearch_url") or "-")}</span>'
+                     f'<span class="mono-ellipsis">{_or_dash(s.get("elasticsearch_url"))}</span>'
                      f'<span class="text-secondary">Kibana</span>'
-                     f'<span class="mono-ellipsis">{escape(s.get("kibana_url") or "-")}</span>')
+                     f'<span class="mono-ellipsis">{_or_dash(s.get("kibana_url"))}</span>')
         type_attrs = (f'data-es-url="{escape(s.get("elasticsearch_url") or "")}" '
                       f'data-kb-url="{escape(s.get("kibana_url") or "")}" ')
     status_pill = _status_pill_html(s, target_id=f"siem-status-{sid}")
@@ -2980,7 +2967,7 @@ def _siem_card(s: dict) -> str:
         f'data-click="mgmt.siemEdit" data-id="{sid}" data-label="{lbl_esc}" data-type="{stype_esc}" '
         f'{type_attrs}data-tls-verify="{"true" if s.get("tls_verify") else "false"}"',
         f'hx-delete="/api/management/siems/{sid}" hx-target="#mgmt-integrations" hx-swap="innerHTML" '
-        f'hx-confirm="Delete SIEM \'{lbl_esc}\'? This will unlink it from all clients."')
+        f'data-confirm-title="Delete SIEM" data-confirm-label="Delete" hx-confirm="Delete SIEM \'{lbl_esc}\'? This will unlink it from all clients."')
 
     return f'''
     <div class="system-card stack" data-integration="siem">
@@ -3003,7 +2990,7 @@ def _siem_card(s: dict) -> str:
     </div>'''
 
 
-NO_MANAGE_TITLE = "Only a super admin can change a Platform Admin or a user who is also on a client you don&#39;t administer"
+NO_MANAGE_TITLE = "Only a super admin can change a Platform Admin or a user who is also on a client you don't administer"
 # A single sign-on user on a client Keycloak's Role mapping names (#133): set at each sign-in, not here.
 
 
@@ -3021,114 +3008,17 @@ def _source_badge(provider: str, kc_start=None) -> str:
 
 def _render_users_tab(users: list, all_roles: list, clients: list,
                       current_user=None) -> str:
-    """Render the Users tab content with Manage Clients action.
-
-    The Roles column has moved to the Client Detail page — this tab is now
-    a global directory only (username, source, active, last login, clients).
-    A "Platform Admin" toggle column is rendered only when ``current_user``
-    is a platform super-admin (so tenant admins cannot grant themselves
-    cross-tenant powers). 4.1.6.
-    """
-    if not users:
-        return '<p class="text-muted fs-base">No users found.</p>'
-
-    show_super = bool(current_user and getattr(current_user, "is_superadmin", False))
-    self_id = getattr(current_user, "id", None) if current_user else None
-
-    rows = ""
+    """Settings → Management → Users (partials/management_users.html): the accounts, each with a tick
+    for the bulk bar and a ⋮. The Platform Admin column is drawn only for a super admin, so a client
+    admin cannot grant themselves cross-tenant powers."""
     for u in users:
-        provider = (u.get("auth_provider") or "local").lower()
-        source_badge = _source_badge(provider, u.get("_kc_start"))
-
-        active_checked = "checked" if u.get("is_active") else ""
-        manage = u.get("_manage", True)
-        manage_title = "" if manage else ' title="%s"' % NO_MANAGE_TITLE
-        manage_disabled = "" if manage else " disabled"
-        last_login = str(u["last_login"])[:19] if u.get("last_login") else "Never"
-
-        # Platform Admin toggle (super-admin viewers only). Self-revoke is
-        # blocked at the endpoint AND disabled in the UI so the operator
-        # cannot accidentally lock themselves out.
-        super_cell = ""
-        if show_super:
-            sa_checked = "checked" if u.get("is_superadmin") else ""
-            disabled = "disabled" if (self_id and u["id"] == self_id) else ""
-            title = (
-                "You cannot change your own platform-admin flag"
-                if disabled else "Grant or revoke platform-admin (cross-tenant)"
-            )
-            super_cell = f'''<td title="{title}">
-                <label class="toggle-switch toggle-sm">
-                    <input type="checkbox" {sa_checked} {disabled}
-                           hx-post="/api/management/users/{u['id']}/superadmin"
-                           hx-target="#management-content"
-                           hx-swap="innerHTML"
-                           hx-trigger="change"
-                           hx-confirm="{'Revoke' if u.get('is_superadmin') else 'Grant'} platform-admin for {_esc(u['username'])}?">
-                    <span class="toggle-slider"></span>
-                </label>
-            </td>'''
-
-        rows += f'''<tr id="user-row-{u['id']}">
-            <td>{u['username']}</td>
-            <td>{u.get('email') or '-'}</td>
-            <td>{source_badge}</td>
-            <td{manage_title}>
-                <label class="toggle-switch toggle-sm">
-                    <input type="checkbox" {active_checked}{manage_disabled}
-                           hx-post="/api/management/users/{u['id']}/toggle-active"
-                           hx-target="#management-content"
-                           hx-swap="innerHTML"
-                           hx-trigger="change">
-                    <span class="toggle-slider"></span>
-                </label>
-            </td>
-            {super_cell}
-            <td>{last_login}</td>
-            <td class="mgmt-users__more">{_user_menu(u, manage, u["id"] == self_id)}</td>
-        </tr>'''
-
-    add_form = '''
-    <details class="add-user-details mb-lg">
-        <summary class="btn btn-secondary btn-sm cursor-pointer">+ Add local user</summary>
-        <p class="text-secondary fs-sm m-0 mt-sm">
-            Roles are assigned per-tenant from the Client Detail page after creation.
-        </p>
-        <form hx-post="/api/management/users" hx-target="#management-content" hx-swap="innerHTML"
-              class="inset-form">
-            <div>
-                <label class="form-label text-sm">Username *</label>
-                <input type="text" name="new_username" class="form-input" required placeholder="username" autocomplete="off">
-            </div>
-            <div>
-                <label class="form-label text-sm">Email</label>
-                <input type="email" name="new_email" class="form-input" placeholder="user@example.com">
-            </div>
-            <div>
-                <label class="form-label">Full name</label>
-                <input type="text" name="new_full_name" class="form-input" placeholder="Full Name">
-            </div>
-            <div>
-                <label class="form-label text-sm">Password *</label>
-                <input type="password" name="new_password" class="form-input" required minlength="8" placeholder="Min 8 chars" autocomplete="new-password">
-            </div>
-            <div class="span-all">
-                <button type="submit" class="btn btn-primary btn-sm">Create user</button>
-            </div>
-        </form>
-    </details>'''
-
-    super_th = "<th>Platform Admin</th>" if show_super else ""
-    return f'''
-    {add_form}
-    <table class="mapping-table">
-        <thead><tr>
-            <th>Username</th><th>Email</th><th>Source</th>
-            <th>Active</th>{super_th}<th>Last Login</th>
-            <th class="mgmt-users__more"><span class="sr-only">Actions</span></th>
-        </tr></thead>
-        <tbody>{rows}</tbody>
-    </table>'''
+        u["_source"] = _source_badge(u.get("auth_provider"), u.get("_kc_start"))
+        u.setdefault("_manage", True)
+    env = _templates_env()
+    return env.get_template("partials/management_users.html").render(
+        users=users, show_super=bool(current_user and getattr(current_user, "is_superadmin", False)),
+        self_id=getattr(current_user, "id", None) if current_user else None,
+        no_manage_title=NO_MANAGE_TITLE)
 
 
 def _render_role_templates(request: Request, db, client_id: Optional[str]) -> str:
@@ -3161,7 +3051,7 @@ def _gitlab_card(i: dict) -> str:
         f'data-click="mgmt.gitlabEdit" data-id="{iid}" data-label="{lbl_esc}" data-url="{url_esc}" '
         f'data-tls-verify="{"true" if i.get("tls_verify") else "false"}"',
         f'hx-delete="/api/management/gitlab/{iid}" hx-target="#mgmt-integrations" hx-swap="innerHTML" '
-        f'hx-confirm="Delete GitLab instance \'{lbl_esc}\'? Every client&#39;s projects on it are unlinked too."')
+        f'data-confirm-title="Delete GitLab instance" data-confirm-label="Delete" hx-confirm="Delete GitLab instance \'{lbl_esc}\'? Every client&#39;s projects on it are unlinked too."')
 
     return f'''
     <div class="system-card stack" data-integration="gitlab">
@@ -3216,7 +3106,7 @@ def _keycloak_card(i: dict) -> str:
         f'data-internal-url="{internal_esc}" data-realm="{realm_esc}" data-client-id="{client_esc}" '
         f'data-pg-client-id="{pg_esc}" data-tls-verify="{"true" if i.get("tls_verify") else "false"}"',
         f'hx-delete="/api/management/keycloak/{iid}" hx-target="#mgmt-integrations" hx-swap="innerHTML" '
-        f'hx-confirm="{confirm}"',
+        f'data-confirm-title="Delete Keycloak integration" data-confirm-label="Delete" hx-confirm="{confirm}"',
         # Which Keycloak groups give which role on which clients (#133): the sign-in Keycloak's.
         _menu_item("Role mapping", "users", "Role mapping",
                    'hx-get="/api/management/keycloak/role-mapping" hx-target="#modal-container" hx-swap="innerHTML"')
@@ -3241,11 +3131,11 @@ def _keycloak_card(i: dict) -> str:
                 <span class="text-secondary">Realm</span>
                 <span class="mono text-sm">{realm_esc}</span>
                 <span class="text-secondary">Client ID</span>
-                <span class="mono text-sm">{client_esc or '—'}</span>
+                <span class="mono text-sm">{client_esc or _NO_VALUE}</span>
                 <span class="text-secondary">Client secret</span>
                 <span class="text-secondary fs-sm">{configured(i.get("client_secret_enc"))}</span>
                 <span class="text-secondary">Password-grant client</span>
-                <span class="mono text-sm">{pg_esc or '—'}</span>
+                <span class="mono text-sm">{pg_esc or _NO_VALUE}</span>
             </div>
         </div>
         <div class="system-card__footer card-footer-wrap">
@@ -3303,8 +3193,6 @@ async def remove_data_window(request: Request, client_id: str, db: DbDep, user: 
 
 def _render_client_siems_partial(client_id: str, db, toast: str = None, warning: str = None) -> HTMLResponse:
     """Re-render the client SIEMs section using Jinja2 partial, with a success toast and/or a warning."""
-    import os
-    from jinja2 import Environment, FileSystemLoader
 
     client = db.get_client(client_id)
     client_siems = db.get_client_siems(client_id)
@@ -3347,8 +3235,7 @@ def _render_client_siems_partial(client_id: str, db, toast: str = None, warning:
     except Exception:
         pass
 
-    templates_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "templates")
-    env = Environment(loader=FileSystemLoader(templates_dir), autoescape=True)
+    env = _templates_env()
     template = env.get_template("partials/client_siems.html")
     from app.config import get_settings as _get_settings
     _settings = _get_settings()
@@ -3436,14 +3323,16 @@ def _toast_oob(toast: str = None, kind: str = "success") -> str:
     return f'<div hx-swap-oob="afterbegin:#toast-container"><div class="toast toast-{kind}">{escape(toast)}</div></div>'
 
 
+def _toast_only(message: str, kind: str = "warning") -> HTMLResponse:
+    """Only a toast: what the request would have redrawn stays as it is, so a dialog keeps what was typed."""
+    return HTMLResponse(_toast_oob(message, kind), headers={"HX-Reswap": "none"})
+
+
 def _render_client_settings_partial(client_id: str, db, part: str, toast: str = None) -> HTMLResponse:
     """Re-render one of the sections of the client's Rule settings tab (#108): ``part`` is
     "validation" (partials/client_validation.html) or "monitoring" (partials/client_monitoring.html)."""
-    import os
-    from jinja2 import Environment, FileSystemLoader
     from app.config import get_settings
-    templates_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "templates")
-    env = Environment(loader=FileSystemLoader(templates_dir), autoescape=True)
+    env = _templates_env()
     html = env.get_template(f"partials/client_{part}.html").render(
         client=db.get_client(client_id), settings=get_settings(), **client_data_windows_context(client_id, db))
     return HTMLResponse(html + _toast_oob(toast))
@@ -3496,14 +3385,11 @@ def _render_client_connectors_partial(client_id: str, db, toast: str = None) -> 
     the full client detail page.
     """
     from html import escape
-    import os
-    from jinja2 import Environment, FileSystemLoader
 
     client = db.get_client(client_id)
     linked, available = _client_connector_rows(client_id, db)
 
-    templates_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "templates")
-    env = Environment(loader=FileSystemLoader(templates_dir), autoescape=True)
+    env = _templates_env()
     template = env.get_template("partials/client_connectors.html")
     html = template.render(
         client=client,
@@ -3530,25 +3416,29 @@ def _decorate_client_users(db, client_id: str, client_users: list) -> None:
         u["_source"] = _source_badge(u.get("auth_provider"), starts.get(u["id"]))
 
 
+def users_to_add(db, client_users: list) -> list:
+    """The users not on a client yet, for its Add users list: by name, each with ``_kc_start``, the
+    starting roles Keycloak's Role mapping gives them (#133; none for a TIDE account)."""
+    on = {u["id"] for u in client_users}
+    starts = db.keycloak_defaults()
+    return sorted(({**u, "_kc_start": starts.get(u["id"], [])} for u in db.get_all_users() if u["id"] not in on),
+                  key=lambda u: (u.get("full_name") or u["username"]).lower())
+
+
 def _render_client_users_partial(client_id: str, db, toast: str = None, viewer=None,
                                  toast_level: str = "success") -> HTMLResponse:
     """Re-render the client users section using Jinja2 partial."""
     from html import escape
-    import os
-    from jinja2 import Environment, FileSystemLoader
 
     client = db.get_client(client_id)
     client_users = db.get_client_users(client_id)
-    all_users = db.get_all_users()
     all_roles = db.get_all_roles()
     # Decorate each assigned user with their roles for THIS tenant (several allowed) so
     # the template can tick them without doing N queries itself.
     _decorate_client_users(db, client_id, client_users)
-    assigned_ids = {u["id"] for u in client_users}
-    available_users = [u for u in all_users if u["id"] not in assigned_ids]
+    available_users = users_to_add(db, client_users)
 
-    templates_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "templates")
-    env = Environment(loader=FileSystemLoader(templates_dir), autoescape=True)
+    env = _templates_env()
     template = env.get_template("partials/client_users.html")
     html = template.render(
         client=client, client_users=client_users,
@@ -3569,8 +3459,6 @@ def _render_client_users_partial(client_id: str, db, toast: str = None, viewer=N
 def _render_client_systems_partial(client_id: str, db, toast: str = None) -> HTMLResponse:
     """Re-render the client systems section using Jinja2 partial."""
     from html import escape
-    import os
-    from jinja2 import Environment, FileSystemLoader
     from app.inventory_engine import list_systems, list_playbooks, get_system_summaries
     from app.services.tenant_manager import tenant_context_for
 
@@ -3583,76 +3471,13 @@ def _render_client_systems_partial(client_id: str, db, toast: str = None) -> HTM
     available_systems = [s for s in all_systems if s.id not in assigned_ids]
     all_clients = [c for c in db.list_clients() if c["id"] != client_id]
 
-    templates_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "templates")
-    env = Environment(loader=FileSystemLoader(templates_dir), autoescape=True)
+    env = _templates_env()
     template = env.get_template("partials/client_systems.html")
     html = template.render(
         client=client, client_systems=client_systems,
         system_summaries=system_summaries,
         available_systems=available_systems,
         all_clients=all_clients,
-    )
-
-    # OOB update the edit-systems-modal in client_detail.html
-    sys_options = "".join(
-        f'<option value="{s.id}">{escape(s.name)}'
-        f'{" (" + escape(s.classification) + ")" if s.classification else ""}'
-        f'</option>'
-        for s in available_systems
-    )
-    client_opts = "".join(
-        f'<option value="{c["id"]}">{escape(c["name"])}</option>'
-        for c in all_clients
-    )
-
-    # Rebuild the edit-systems-modal OOB
-    sys_list_items = ""
-    for s in client_systems:
-        cls_badge = f' <span class="badge badge-muted fs-2xs">{escape(s.classification)}</span>' if s.classification else ""
-        sys_list_items += (
-            f'<div class="list-row">'
-            f'<span>{escape(s.name)}{cls_badge}</span>'
-            f'<div class="flex gap-xs">'
-            f'<button class="btn btn-ghost btn-xs" data-click="clientDetail.moveSystem" data-id="{s.id}" data-name="{escape(s.name)}">'
-            f'{_icon("arrow-right-left", "12")} Move</button>'
-            f'<button class="btn btn-ghost btn-xs text-danger" hx-delete="/api/management/clients/{client_id}/systems/{s.id}" hx-target="#client-systems-section" hx-swap="innerHTML" hx-confirm="Remove \'{escape(s.name)}\' from this client?">'
-            f'{_icon("x", "12")} Remove</button>'
-            f'</div></div>'
-        )
-
-    modal_body = '<div class="stack gap-md">'
-    if client_systems:
-        modal_body += f'<div><label class="form-label">Current systems</label><div class="stack gap-xs">{sys_list_items}</div></div>'
-    if available_systems:
-        modal_body += (
-            f'<hr class="divider-line">'
-            f'<form hx-post="/api/management/clients/{client_id}/systems" hx-target="#client-systems-section" hx-swap="innerHTML" class="stack gap-ms" data-request-hides="edit-systems-modal">'
-            f'<label class="form-label">Add system</label>'
-            f'<select name="system_id" class="form-input" required><option value="" disabled selected>Select a system&hellip;</option>{sys_options}</select>'
-            f'<button type="submit" class="btn btn-primary btn-sm">{_icon("plus", "14")} Add system</button></form>'
-        )
-    if all_clients:
-        modal_body += (
-            f'<hr class="divider-line">'
-            f'<form hx-post="/api/management/clients/{client_id}/move-from" hx-target="#client-systems-section" hx-swap="innerHTML" class="stack gap-ms" data-request-hides="edit-systems-modal">'
-            f'<label class="form-label">Move from Another Client</label>'
-            f'<select name="source_client_id" class="form-input" required hx-get="/api/management/clients/{client_id}/move-from/systems" hx-target="#edit-move-from-system-select" hx-trigger="change" hx-include="this" hx-swap="innerHTML">'
-            f'<option value="" disabled selected>Select source client&hellip;</option>{client_opts}</select>'
-            f'<select name="system_id" id="edit-move-from-system-select" class="form-input" required><option value="" disabled selected>Select a source client first&hellip;</option></select>'
-            f'<button type="submit" class="btn btn-primary btn-sm">{_icon("arrow-right-left", "14")} Move here</button></form>'
-        )
-    modal_body += (
-        f'<div class="flex justify-end">'
-        f'<button type="button" class="btn btn-secondary btn-sm" data-click="el.hide" data-target="edit-systems-modal">Close</button></div></div>'
-    )
-
-    edit_modal_oob = (
-        f'<div id="edit-systems-modal" class="modal-overlay" style="display:none;" hx-swap-oob="true" '
-        f'data-click="backdrop.hide">'
-        f'<div class="modal-content modal-md"><div class="modal-header">'
-        f'<h3 class="modal-title">Manage systems — {escape(client["name"])}</h3>'
-        f'{_close_button('data-click="el.hide" data-target="edit-systems-modal"')}</div>'
-        f'{modal_body}</div></div>'
     )
 
     toast_html = ""
@@ -3662,7 +3487,7 @@ def _render_client_systems_partial(client_id: str, db, toast: str = None) -> HTM
             f'<div class="toast toast-success">{escape(toast)}</div></div>'
         )
 
-    return HTMLResponse(f"{html}{edit_modal_oob}{toast_html}")
+    return HTMLResponse(f"{html}{toast_html}")
 
 
 def can_switch_to_client(user, client_id: str, db) -> bool:
@@ -3671,11 +3496,10 @@ def can_switch_to_client(user, client_id: str, db) -> bool:
     return bool(user) and (user.is_superadmin or client_id in db.get_user_client_ids(user.id))
 
 
-def _render_client_baselines_partial(client_id: str, db, user, toast: str = None) -> HTMLResponse:
+def _render_client_baselines_partial(client_id: str, db, user, toast: str = None,
+                                     level: str = "success") -> HTMLResponse:
     """Re-render the client baselines section using Jinja2 partial."""
     from html import escape
-    import os
-    from jinja2 import Environment, FileSystemLoader
     from app.inventory_engine import list_playbooks
     from app.services.tenant_manager import tenant_context_for
 
@@ -3687,8 +3511,7 @@ def _render_client_baselines_partial(client_id: str, db, user, toast: str = None
     available_baselines = [b for b in all_baselines if b.id not in assigned_ids]
     other_clients = [c for c in db.list_clients() if c["id"] != client_id]
 
-    templates_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "templates")
-    env = Environment(loader=FileSystemLoader(templates_dir), autoescape=True)
+    env = _templates_env()
     template = env.get_template("partials/client_baselines.html")
     html = template.render(
         client=client, client_baselines=client_baselines,
@@ -3697,68 +3520,14 @@ def _render_client_baselines_partial(client_id: str, db, user, toast: str = None
         can_switch=can_switch_to_client(user, client_id, db),
     )
 
-    # OOB update the edit-baselines-modal
-    bl_list_items = ""
-    for b in client_baselines:
-        bl_list_items += (
-            f'<div class="list-row">'
-            f'<span>{escape(b.name)}</span>'
-            f'<button class="btn btn-ghost btn-xs text-danger" hx-delete="/api/management/clients/{client_id}/baselines/{b.id}" hx-target="#client-baselines-section" hx-swap="innerHTML" hx-confirm="Remove \'{escape(b.name)}\' from this client?">'
-            f'{_icon("x", "12")} Remove</button></div>'
-        )
-
-    bl_options = "".join(
-        f'<option value="{b.id}">{escape(b.name)}</option>'
-        for b in available_baselines
-    )
-    client_opts = "".join(
-        f'<option value="{c["id"]}">{escape(c["name"])}</option>'
-        for c in other_clients
-    )
-
-    modal_body = '<div class="stack gap-md">'
-    if client_baselines:
-        modal_body += f'<div><label class="form-label">Current baselines</label><div class="stack gap-xs">{bl_list_items}</div></div>'
-    if available_baselines:
-        modal_body += (
-            f'<hr class="divider-line">'
-            f'<form hx-post="/api/management/clients/{client_id}/baselines" hx-target="#client-baselines-section" hx-swap="innerHTML" class="stack gap-ms" data-request-hides="edit-baselines-modal">'
-            f'<label class="form-label">Add baseline</label>'
-            f'<select name="baseline_id" class="form-input" required><option value="" disabled selected>Select a baseline&hellip;</option>{bl_options}</select>'
-            f'<button type="submit" class="btn btn-primary btn-sm">{_icon("plus", "14")} Add baseline</button></form>'
-        )
-    if other_clients:
-        modal_body += (
-            f'<hr class="divider-line">'
-            f'<form hx-post="/api/management/clients/{client_id}/clone-baseline" hx-target="#client-baselines-section" hx-swap="innerHTML" class="stack gap-ms" data-request-hides="edit-baselines-modal">'
-            f'<label class="form-label">Clone from Another Client</label>'
-            f'<select name="source_client_id" class="form-input" required hx-get="/api/management/clients/{client_id}/clone-baseline/baselines" hx-target="#edit-clone-baseline-select" hx-trigger="change" hx-include="this" hx-swap="innerHTML">'
-            f'<option value="" disabled selected>Select source client&hellip;</option>{client_opts}</select>'
-            f'<select name="baseline_id" id="edit-clone-baseline-select" class="form-input" required><option value="" disabled selected>Select a source client first&hellip;</option></select>'
-            f'<button type="submit" class="btn btn-primary btn-sm">{_icon("copy", "14")} Clone baseline</button></form>'
-        )
-    modal_body += (
-        f'<div class="flex justify-end">'
-        f'<button type="button" class="btn btn-secondary btn-sm" data-click="el.hide" data-target="edit-baselines-modal">Close</button></div></div>'
-    )
-
-    edit_modal_oob = (
-        f'<div id="edit-baselines-modal" class="modal-overlay" style="display:none;" hx-swap-oob="true" '
-        f'data-click="backdrop.hide">'
-        f'<div class="modal-content modal-md"><div class="modal-header">'
-        f'<h3 class="modal-title">Manage baselines — {escape(client["name"])}</h3>'
-        f'{_close_button('data-click="el.hide" data-target="edit-baselines-modal"')}</div>'
-        f'{modal_body}</div></div>'
-    )
-
     toast_html = ""
     if toast:
         toast_html = (
             f'<div hx-swap-oob="afterbegin:#toast-container">'
-            f'<div class="toast toast-success">{escape(toast)}</div></div>'
+            f'<div class="toast toast-{level}">{escape(toast)}</div></div>'
         )
 
-    return HTMLResponse(f"{html}{edit_modal_oob}{toast_html}")
+    return HTMLResponse(f"{html}{toast_html}")
 
 
 
@@ -4587,7 +4356,7 @@ def _connector_card(c: dict, vendor_by_name: dict) -> str:
         "Connector", _test_attrs("connectors", cid, f"connector-status-{cid}"),
         f'data-click="mgmt.connectorEdit" data-id="{cid}"',
         f'hx-delete="/api/management/connectors/{cid}" hx-target="#mgmt-integrations" hx-swap="innerHTML" '
-        f'hx-confirm="Delete connector \'{lbl_esc}\'? This will unlink it from all clients."')
+        f'data-confirm-title="Delete connector" data-confirm-label="Delete" hx-confirm="Delete connector \'{lbl_esc}\'? This will unlink it from all clients."')
     return f'''
     <div class="system-card stack" data-integration="intel">
         <div class="system-card__title flex items-center justify-between">
@@ -5006,7 +4775,7 @@ def link_connector_to_client(client_id: str, connector_id: str, db: DbDep, user:
         return HTMLResponse(errors.could_not_alert("link the connector", exc), status_code=500)
     logger.info("Connector %s linked to client %s by %s", connector_label(connector_id), client_label(client_id),
                 user.username)
-    return _render_client_connectors_partial(client_id, db, toast="Connector linked.")
+    return _render_client_connectors_partial(client_id, db, toast="Connector added.")
 
 
 @router.post("/clients/{client_id}/connectors", response_class=HTMLResponse)
@@ -5030,7 +4799,7 @@ async def add_connector_to_client(request: Request, client_id: str,
         "Connector %s linked to client %s by %s (form)",
         connector_label(connector_id), client_label(client_id), user.username,
     )
-    return _render_client_connectors_partial(client_id, db, toast="Connector linked.")
+    return _render_client_connectors_partial(client_id, db, toast="Connector added.")
 
 
 @router.delete("/clients/{client_id}/connectors/{connector_id}", response_class=HTMLResponse)
@@ -5042,7 +4811,7 @@ def unlink_connector_from_client(client_id: str, connector_id: str, db: DbDep, u
         return HTMLResponse(errors.could_not_alert("unlink the connector", exc), status_code=500)
     logger.info("Connector %s unlinked from client %s by %s", connector_label(connector_id), client_label(client_id),
                 user.username)
-    return _render_client_connectors_partial(client_id, db, toast="Connector unlinked.")
+    return _render_client_connectors_partial(client_id, db, toast="Connector removed.")
 
 
 # ---------------------------------------------------------------------------

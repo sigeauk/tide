@@ -1,6 +1,8 @@
 {% from "macros/metrics.html" import metric_card, metric_change, metric_change_tip %}
-{# A system's page shows four cards (six with Wazuh devices): Techniques on Covered, Unmapped and Not counted on
-   No coverage. A Dashboard section passes the ones it chose (dashboards.SOURCES). #}
+{# A system's page shows four cards (six with Wazuh devices): Techniques on Covered; No coverage's second
+   line says how many of its own have no rule chosen and how many only rules that don't count. A Dashboard
+   section passes the ones it chose (dashboards.SOURCES): its Unmapped and Not counted cards count every
+   technique, whatever its status. #}
 {% set keys = metric_keys | default(['covered', 'effective', 'no_coverage', 'known_gaps', 'vulnerabilities', 'hardening']) %}{% set link = metric_link | default(none) %}
 {#
   Metric strip for one system's baseline steps.
@@ -43,9 +45,9 @@
 {% call metric_card('no_coverage', keys, link, 'metric-card--tip', tip=true) %}
     <p class="metric-value {{ 'danger' if t.none_critical else 'warning' if t.none }}">{{ t.none }}</p>
     <p class="metric-label">No coverage</p>
-    <p class="metric-sub">{{ t.unmapped }} unmapped · {{ t.uncounted }} not counted</p>
+    <p class="metric-sub">{{ t.none_unmapped }} unmapped · {{ t.none_uncounted }} not counted</p>
     {{ metric_change(changes.no_coverage) }}
-    <div class="metric-tip" role="tooltip">Nothing catching this yet{% if t.none_critical %}; {{ t.none_critical }} {{ 'has' if t.none_critical == 1 else 'have' }} Critical priority{% endif %}. Unmapped: no rule chosen for them. Not counted: a rule is disabled, or only where this system isn't measured{{ metric_change_tip(changes.no_coverage) }}</div>
+    <div class="metric-tip" role="tooltip">Nothing catching this yet{% if t.none_critical %}; {{ t.none_critical }} {{ 'has' if t.none_critical == 1 else 'have' }} Critical priority{% endif %}. Of these, unmapped: no rule chosen. Not counted: a rule is chosen, but is disabled, gone from its SIEM, or only where this system isn't measured{{ metric_change_tip(changes.no_coverage) }}</div>
 {% endcall %}
 
 {% call metric_card('known_gaps', keys, link, 'metric-card--tip', tip=true) %}

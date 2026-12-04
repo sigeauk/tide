@@ -13,6 +13,7 @@ from fastapi.responses import HTMLResponse, Response
 from app.api.deps import (ActiveClient, DbDep, RequireUser, RequireAdmin, admin_client_ids, can_manage_user,
                           require_client_member, require_manageable_user)
 from app.models.auth import User
+from app.services.icons import or_dash as _or_dash, templates_env as _templates_env
 from app.services.log_context import audit_admin
 
 logger = logging.getLogger(__name__)
@@ -147,35 +148,13 @@ def list_api_keys(request: Request, db: DbDep, user: RequireAdmin):
     is_admin = user.is_superadmin or bool(admin_client_ids(user))
     keys = [k for k in db.list_api_keys() if _may_manage_key(db, user, k)] if is_admin \
         else db.list_api_keys(created_by_user_id=user.id)
-    if not keys:
-        return HTMLResponse('<p class="text-muted fs-base">No API keys created yet.</p>')
-    rows = ""
+    owners = {}
     for k in keys:
-        created = str(k["created_at"])[:19] if k["created_at"] else "-"
-        used = str(k["last_used_at"])[:19] if k["last_used_at"] else "Never"
-        short_hash = k["key_hash"][:12] + "…"
-        owner = k.get("created_by_user_id") or "legacy"
-        owner_col = f"<td class=\"api-key-owner\">{escape(owner)}</td>" if is_admin else ""
-        rows += f"""<tr>
-            <td>{escape(k["label"] or "")}</td>
-            <td class="mono fs-md">{short_hash}</td>
-            <td>{created}</td>
-            <td>{used}</td>
-            {owner_col}
-            <td>
-                <button class="btn btn-danger btn-sm"
-                        hx-delete="/api/settings/api-keys/{k["key_hash"]}"
-                        hx-target="#api-key-list"
-                        hx-confirm="Revoke this API key?">Revoke</button>
-            </td>
-        </tr>"""
-    owner_head = "<th>Owner</th>" if is_admin else ""
-    return HTMLResponse(f"""
-    <table class="mapping-table">
-        <thead><tr><th>Label</th><th>Key ID</th><th>Created</th><th>Last Used</th>{owner_head}<th></th></tr></thead>
-        <tbody>{rows}</tbody>
-    </table>
-    """)
+        owner_id = k.get("created_by_user_id")
+        if owner_id and owner_id not in owners:
+            owners[owner_id] = (db.get_user_by_id(owner_id) or {}).get("username") or ""
+        k["owner"] = owners.get(owner_id, "")
+    return HTMLResponse(_templates_env().get_template("partials/api_keys.html").render(keys=keys, show_owner=is_admin))
 
 
 @router.post("/api-keys", response_class=HTMLResponse)
@@ -450,7 +429,7 @@ def _render_user_row(u: dict, all_roles: list, user_roles: list, may_support: bo
                     hx-delete="/api/settings/users/{u['id']}"
                     hx-target="#user-list"
                     hx-swap="innerHTML"
-                    hx-confirm="Delete user {escape(u['username'])}?">Delete</button>
+                    data-confirm-title="Delete user" data-confirm-label="Delete" hx-confirm="Delete user {escape(u['username'])}?">Delete</button>
             {reset_controls}'''
     else:
         active_cell = "Yes" if u.get("is_active") else "No"
@@ -459,7 +438,7 @@ def _render_user_row(u: dict, all_roles: list, user_roles: list, may_support: bo
                         f'only a super admin can reset, deactivate or delete them.</span>')
     return f"""<tr id="user-row-{u['id']}">
         <td>{escape(u['username'])}</td>
-        <td>{escape(u.get('email') or '-')}</td>
+        <td>{_or_dash(u.get('email'))}</td>
         <td>{source_badge}</td>
         <td>
             <form class="inline-role-form"

@@ -1,5 +1,5 @@
 {
-  "about": "Written by the generator of the air-gap demo's events: what each log file holds. Edit the generator (test/sim_airgap_events.py), not this.",
+  "about": "Written by the generator of the air-gap demo's events: what each log file holds. Edit the generator, not this.",
   "built_from": "Events made for the demo (CC0-1.0). No noise: only the attack's events.",
   "span": [
     "2026-03-12T08:55:00.000Z",

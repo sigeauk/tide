@@ -22,6 +22,12 @@ Each step of a rule sync is also timed (:func:`step`, :func:`timed`): every call
 Elasticsearch and each of TIDE's own steps, with what it covered. They are kept on the run as
 ``detail.steps`` (in the order they ended) and shown from its time in Diagnostics → Sync activity, so
 where a sync spends its time can be read without the log. Each is also one ``[perf] Step`` log line.
+
+A rule sync runs its checks (Rule Monitoring's and Rule Tuning's: Elasticsearch's data, the alerts, the
+exception lists, GitLab's issues, Elastic's validator) unless its scope says ``"checks": false``: Rule Health's
+Sync reads the rules only, Run checks, the maintenance window and a simulation do both (decided 2026-12-04,
+7.2.0). A run from before then has no such key and ran both. A step that fails inside :func:`checking` is
+marked as a check's, so Rule Monitoring keeps it until the checks run again.
 """
 from __future__ import annotations
 
@@ -31,6 +37,7 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any, Dict, Iterator, List, Optional
 
 logger = logging.getLogger(__name__)
@@ -56,6 +63,7 @@ _COLUMNS = ("id", "sync_kind", "status", "started_at", "finished_at", "duration_
 _steps_failed: Dict[str, List[Dict[str, str]]] = {}     # run id -> its failed steps, until it finishes
 _steps: Dict[str, List[Dict[str, Any]]] = {}            # run id -> its timed steps, until it finishes
 _steps_lock = threading.Lock()
+_checking: ContextVar[bool] = ContextVar("sync_checking", default=False)
 MAX_STEPS = 200          # steps kept on one run; a sync of many destinations stays well under it
 
 
@@ -74,7 +82,23 @@ def step_failed(step: str, error: Any) -> None:
         return
     text = str(error).strip().splitlines()[0][:300] if str(error).strip() else type(error).__name__
     with _steps_lock:
-        _steps_failed.setdefault(run_id, []).append({"step": step, "error": text})
+        _steps_failed.setdefault(run_id, []).append({"step": step, "error": text, **({"checks": True} if _checking.get() else {})})
+
+
+@contextmanager
+def checking() -> Iterator[None]:
+    """The steps inside are the sync's checks (its second stage): a step that fails there is marked as a
+    check's (``"checks": true``), kept on Rule Monitoring until the checks run again."""
+    token = _checking.set(True)
+    try:
+        yield
+    finally:
+        _checking.reset(token)
+
+
+def ran_checks(run: Optional[Dict[str, Any]]) -> bool:
+    """Did this rule sync run the checks too: all but Rule Health's Sync since 7.2.0, every one before."""
+    return bool(run) and (run.get("scope") or {}).get("checks", True) is not False
 
 
 def timed(step: str, ms: float, note: str = "") -> None:
@@ -241,6 +265,8 @@ def _row(r) -> Dict[str, Any]:
         except ValueError:
             d[key[:-5]] = {}
     d["kind_label"] = KIND_LABELS.get(d["sync_kind"], d["sync_kind"])
+    if d["sync_kind"] == "rules" and ran_checks(d):
+        d["kind_label"] = "Rule sync and checks"
     d["retryable"] = d["sync_kind"] == "rules" and (d["status"] in ("failed", "partial", "interrupted")
                                                     or (d["status"] == "success" and bool(d["detail"].get("steps_failed"))))
     return d
@@ -253,9 +279,10 @@ def get(run_id: str) -> Optional[Dict[str, Any]]:
 
 
 def recent(client_ids: Optional[List[str]] = None, *, kind: Optional[str] = None, limit: int = 50,
-           include_unscoped: bool = False) -> List[Dict[str, Any]]:
+           include_unscoped: bool = False, checks: Optional[bool] = None) -> List[Dict[str, Any]]:
     """Newest first. ``client_ids`` limits to those clients' runs (None: every run);
-    ``include_unscoped`` adds runs with no client (a scheduled connector sync spans clients)."""
+    ``include_unscoped`` adds runs with no client (a scheduled connector sync spans clients);
+    ``checks=True`` only the rule syncs that ran the checks (:func:`ran_checks`)."""
     where, params = [], []
     if client_ids is not None:
         if not client_ids and not include_unscoped:
@@ -266,18 +293,38 @@ def recent(client_ids: Optional[List[str]] = None, *, kind: Optional[str] = None
     if kind:
         where.append("sync_kind = ?")
         params.append(kind)
+    if checks:
+        where.append("coalesce(json_extract_string(scope_json, '$.checks'), 'true') <> 'false'")
     sql = (f"SELECT {', '.join(_COLUMNS)} FROM sync_history"
            f"{' WHERE ' + ' AND '.join(where) if where else ''} ORDER BY started_at DESC LIMIT ?")
     with _db().get_shared_connection() as conn:
         return [_row(r) for r in conn.execute(sql, params + [int(limit)]).fetchall()]
 
 
-def last_rule_sync(client_id: str) -> Optional[Dict[str, Any]]:
-    """The client's most recent rule sync, running or finished."""
-    rows = recent([client_id], kind="rules", limit=1)
+def last_rule_sync(client_id: str, checks: bool = False) -> Optional[Dict[str, Any]]:
+    """The client's most recent rule sync, running or finished; ``checks``, the most recent that ran the checks."""
+    rows = recent([client_id], kind="rules", limit=1, checks=checks)
     return rows[0] if rows else None
 
 
-def last_finished_rule_sync(client_id: str) -> Optional[Dict[str, Any]]:
-    """The client's most recent rule sync that has finished, however it ended."""
-    return next((r for r in recent([client_id], kind="rules", limit=10) if r["status"] != "running"), None)
+def last_finished_rule_sync(client_id: str, checks: bool = False) -> Optional[Dict[str, Any]]:
+    """The client's most recent rule sync that has finished, however it ended; ``checks``, the most recent
+    that ran the checks."""
+    return next((r for r in recent([client_id], kind="rules", limit=10, checks=checks) if r["status"] != "running"), None)
+
+
+def last_checked(client_id: str, destinations=None) -> Optional[Any]:
+    """When the checks of the client's rules last ran to the end (Run checks, the maintenance window): the
+    newest rule sync with checks that finished done or partly done, over every destination or one of
+    ``destinations`` (``(siem_id, space)``). None when they never have. Never raises."""
+    wanted = None if destinations is None else {(s, str(sp or "default")) for s, sp in destinations}
+    try:
+        for run in recent([client_id], kind="rules", limit=20, checks=True):
+            if run["status"] not in ("success", "partial"):
+                continue
+            scope = run.get("scope") or {}
+            if wanted is None or not scope.get("siem_id") or (scope["siem_id"], str(scope.get("space") or "default")) in wanted:
+                return run.get("finished_at") or run.get("started_at")
+    except Exception:  # noqa: BLE001 - a card mustn't break its page
+        logger.warning("Could not read when the checks last ran", exc_info=True)
+    return None

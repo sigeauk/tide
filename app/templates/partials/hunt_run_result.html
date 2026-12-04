@@ -35,7 +35,7 @@
         <table>
             <thead><tr>{% for col in result.columns %}<th{% if result.numeric[loop.index0] %} class="is-num"{% endif %}>{{ col }}</th>{% endfor %}</tr></thead>
             <tbody>
-                {% for row in result.rows %}<tr>{% for cell in row %}<td{% if result.numeric[loop.index0] %} class="is-num"{% endif %}{% if cell | length > 60 %} title="{{ cell }}"{% endif %}>{{ cell if cell != '' else '—' }}</td>{% endfor %}</tr>{% endfor %}
+                {% for row in result.rows %}<tr>{% for cell in row %}<td{% if result.numeric[loop.index0] %} class="is-num"{% endif %}{% if cell | length > 60 %} title="{{ cell }}"{% endif %}>{{ cell if cell != '' else ('' | or_dash) }}</td>{% endfor %}</tr>{% endfor %}
             </tbody>
         </table>
     </div>

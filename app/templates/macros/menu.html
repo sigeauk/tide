@@ -16,15 +16,15 @@
 </button>
 {%- endmacro %}
 
-{# A client page section's ⋮ (partials/client_*.html, in window_ui.section_head): ``item`` ("Manage
-   SIEMs") opens the section's dialog (``target``, its id). ``label`` names the section ("Linked SIEMs"). #}
-{% macro manage_menu(label, item, target, title='') -%}
-<div class="rh-more" data-more>
-    {{ more_button(label ~ ' actions', title=title or item, attrs='name="' ~ label ~ ' Actions"') }}
-    <div class="rh-more__menu" role="menu" hidden>
-        <button name="{{ item }}" type="button" role="menuitem" class="rh-more__item" data-click="el.show" data-target="{{ target }}">
-            {{ icon('pencil', '15') }}<span>{{ item }}</span>
-        </button>
-    </div>
+{# A client page section's Add (partials/client_*.html, in window_ui.section_head): ``label``
+   ("Add connector") opens the section's dialog (``target``, its id), which only adds. Changing or
+   removing one is in its row's ⋮. Drawn as the System page's Add device is. #}
+{% macro add_button(label, target, title='') -%}
+<div class="sys-section__tools">
+    <button name="{{ label | title }}" type="button" class="btn btn-primary btn-sm"{% if title %} title="{{ title }}"{% endif %}
+            data-click="el.show" data-target="{{ target }}">
+        {{ icon('plus', '14') }} {{ label }}
+    </button>
 </div>
 {%- endmacro %}
+

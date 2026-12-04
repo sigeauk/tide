@@ -2,7 +2,7 @@
 
 A simulation replays a recorded attack into your SIEM as if it were happening now, in a Kibana space made for it, with detection rules that watch it. The people you choose investigate it in Kibana and answer questions about it in TIDE. It is a way to train your analysts on a real attack, and to see which rules catch it, without touching your own data or rules.
 
-TIDE comes with two attacks from Splunk's Boss of the SOC v1 (public domain): the defacement of a company's website (18 questions) and Cerber ransomware spreading from a desktop to a file share (14 questions).
+TIDE comes with three attacks to investigate. Two are from Splunk's Boss of the SOC v1 (public domain): the defacement of a company's website (18 questions) and Cerber ransomware spreading from a desktop to a file share (14 questions). The third, *Operation Tinsel Breach*, is made up for TIDE: a phishing email at a gift logistics company leads to its Naughty-or-Nice database being changed and its history deleted (10 questions).
 
 ## Who runs them
 
@@ -65,6 +65,8 @@ One simulation at a time can set up, replay or clean up on a SIEM. If TIDE resta
 ### Adding players
 
 While a simulation sets up, replays or plays, **Add players** lists the client's users who aren't playing it yet. Tick the ones to add and choose **Add players**: they can answer its questions from then on, as the players chosen at the start can, and **Simulation** appears in their sidebar. Someone who joins late starts on 0 points.
+
+Someone who isn't on the client isn't listed. **Add them to this client first**, under the list, opens the client's **Users**, where an admin adds them. **Add users** there takes several people at once (see [Create users, and add several at once](CLIENTS.md#create-users-and-add-several-at-once)); then come back to **Add players** and tick them.
 
 ### Adding scenarios
 

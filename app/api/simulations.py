@@ -772,7 +772,9 @@ def _players_dialog(request: Request, db, client_id: str, sim: dict, user, error
     playing = {p["user_id"] for p in simulation.players(_store(db, client_id), sim["id"])}
     return request.app.state.templates.TemplateResponse(request, PLAYERS, {
         "sim": sim, "users": [u for u in _client_users(db, client_id) if u["id"] not in playing],
-        "running": simulation.running(sim), "can_run": user is None or user.can_write("simulations"), "error": error})
+        "running": simulation.running(sim), "can_run": user is None or user.can_write("simulations"), "error": error,
+        # Who may add people to the client: its admins, on its page's Users tab.
+        "users_link": f"/clients/{client_id}?tab=users" if user is None or user.is_admin(client_id) else ""})
 
 
 @router.get("/api/simulations/{sim_id}/players", response_class=HTMLResponse)

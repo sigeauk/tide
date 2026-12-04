@@ -32,7 +32,7 @@
 
 <div class="metrics-grid">
     <div class="metric-card"><p class="metric-value">{{ nist_capability.technique_count }}</p><p class="metric-label">Techniques</p></div>
-    <div class="metric-card"><p class="metric-value">{{ nist_capability.capability_id or 'N/A' }}</p><p class="metric-label">Capability ID</p></div>
+    <div class="metric-card"><p class="metric-value">{{ nist_capability.capability_id or '—' }}</p><p class="metric-label">Capability ID</p></div>
     <div class="metric-card"><p class="metric-value">{{ nist_capability.mapping_type or 'mitigates' }}</p><p class="metric-label">Mapping type</p></div>
 </div>
 

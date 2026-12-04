@@ -1000,7 +1000,7 @@ def _check_live_sync_trace(info: dict) -> None:
         print(f"    client_siem_map pairs → {pairs}")
         if not pairs:
             print("    [STOP] No client_siem_map rows for this client.")
-            print("           Fix: add a SIEM mapping via Management → Link SIEM to Client.")
+            print("           Fix: on the client's page, under Integrations, use Add SIEM.")
             continue
 
         # ── Step 2: tenant DB path ─────────────────────────────────────────

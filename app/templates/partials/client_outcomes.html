@@ -9,17 +9,17 @@
 {{ section_head('Outcomes from Kibana', 'sliders-horizontal') }}
 <div class="sys-section__body scoring-editor">
     <p class="scoring-editor__intro">
-        At each sync TIDE reads what {{ client.name }}'s closed alerts turned out to be: an alert's outcome tag, else the
+        Each time the checks run, TIDE reads what {{ client.name }}'s closed alerts turned out to be: an alert's outcome tag, else the
         outcome its case was closed with, for a case holding one rule's alerts only. A value named as an outcome (TP,
         False Positive, Benign True Positive…) is taken as that outcome; choose another, or Ignore, below. Changes apply
-        from the next sync.
+        from the next time the checks run.
     </p>
     {% if error %}<p class="scoring-editor__msg scoring-editor__msg--error" role="alert">{{ error }}</p>{% endif %}
     {% if message %}<p class="scoring-editor__msg scoring-editor__msg--ok" role="status">{{ message }}</p>{% endif %}
     {% if not read %}
-    <p class="rm-empty">No sync has read this client's alert outcomes yet: the values Kibana holds show here after the next one.</p>
+    <p class="rm-empty">The checks haven't read this client's alert outcomes yet: the values Kibana holds show here after they next run.</p>
     {% elif not cases_read %}
-    <p class="rm-note rm-note--warn">{{ icon('triangle-alert', '13') }} Kibana didn't give the closed cases at the last sync: the SIEM's API key needs Cases read under Security in each space.</p>
+    <p class="rm-note rm-note--warn">{{ icon('triangle-alert', '13') }} Kibana didn't give the closed cases the last time the checks ran: the SIEM's API key needs Cases read under Security in each space.</p>
     {% endif %}
 
     <form name="Submit Outcome Mappings" class="scoring-form"

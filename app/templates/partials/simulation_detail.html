@@ -54,7 +54,7 @@
             {% if s.state not in ('ended', 'cleaning_up') %}
             <button name="End Simulation" type="button" class="btn btn-primary" hx-post="/api/simulations/{{ s.id }}/end"
                     hx-target="#sim-detail" hx-swap="innerHTML"
-                    hx-confirm="End the simulation? Its replays stop, those queued are cancelled, and the players can't answer any more. Its space, rules, logs and alerts stay on the SIEM, and what it set up stays in TIDE, until you clean it up.">
+                    data-confirm-title="End simulation" data-confirm-label="End" hx-confirm="End the simulation? Its replays stop, those queued are cancelled, and the players can't answer any more. Its space, rules, logs and alerts stay on the SIEM, and what it set up stays in TIDE, until you clean it up.">
                 {{ icon('pause', '15') }} {{ 'End it again' if s.interrupted else 'End simulation' }}
             </button>
             {% elif (ended and not s.cleaned) or (s.state == 'cleaning_up' and s.interrupted) %}
@@ -66,7 +66,7 @@
             {% elif ended %}
             <button name="Clear Results" type="button" class="btn btn-secondary" hx-post="/api/simulations/{{ s.id }}/clear"
                     hx-target="#sim-detail" hx-swap="innerHTML"
-                    hx-confirm="Clear this simulation's results from TIDE? Its board, answers and rule results are deleted.">
+                    data-confirm-title="Clear results" data-confirm-label="Clear" hx-confirm="Clear this simulation's results from TIDE? Its board, answers and rule results are deleted.">
                 {{ icon('trash-2', '15') }} Clear results
             </button>
             {% endif %}
@@ -109,7 +109,7 @@
                                     {% set label, ico, ask = part_items[part] %}
                                     <button name="{{ label | title }}" type="button" role="menuitem" class="rh-more__item"
                                             hx-post="/api/simulations/{{ s.id }}/scenarios/{{ p.scenario }}/parts" hx-vals='{"part": "{{ part }}"}'
-                                            hx-target="#sim-detail" hx-swap="innerHTML" hx-confirm="{{ ask.format(name=row.label) }}">
+                                            hx-target="#sim-detail" hx-swap="innerHTML" data-confirm-title="{{ label }}" data-confirm-label="{{ label }}" hx-confirm="{{ ask.format(name=row.label) }}">
                                         {{ icon(ico, '15') }}<span>{{ label }}</span>
                                     </button>
                                     {% endfor %}

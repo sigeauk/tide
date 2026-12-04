@@ -1,0 +1,94 @@
+# The answer key for questions.md: points, the answers each question accepts, and hints.
+# The question text and each answer's write-up stay in questions.md and answers.md.
+#
+# An answer is compared lower-case, with quotes, backticks and extra spaces taken out. It is right if:
+#   accept        it is one of these exactly
+#   contains      it holds every one of these (for answers in several parts)
+#   contains_any  it holds one of these
+#   numbers       its first number is one of these (commas ignored), within tolerance
+# Each hint costs a quarter of the question's points when taken, solved or not.
+
+[[question]]
+n = 1
+points = 100
+accept = ["timmy.7@northpole-gifts.xyz"]
+hints = [
+  "The mail gateway's log is event.dataset : \"sim.mail_gateway\". Which letters to Santa carry a link (url.domain)?",
+  "One sender's domain is the same as the domain its link points to, and isn't a shop.",
+]
+
+[[question]]
+n = 2
+points = 100
+contains = ["northpole-gifts.xyz/wish?id=8841"]
+hints = ["The mail gateway keeps the first link it found in a message in url.original."]
+
+[[question]]
+n = 3
+points = 150
+contains = ["barnaby.elf", "elf-ws-04"]
+hints = [
+  "Sysmon's process start (event.code : 1): what did a browser (process.parent.name : msedge.exe) start that isn't Edge itself?",
+  "Give both, for example: someone.elf on ELF-WS-00",
+]
+
+[[question]]
+n = 4
+points = 200
+contains_any = ["a0fe913193a3726eed1ca41e78801e59", "b41f983cc7f5a403e7639b05625c7715b288285a9638d48a94045670c1072175"]
+hints = [
+  "Sysmon's process start event keeps the file's hashes in process.hash.md5 and process.hash.sha256.",
+  "The path is process.executable. The hash is what's marked: give the path and either hash.",
+]
+
+[[question]]
+n = 5
+points = 150
+contains = ["198.51.100.77", "8443"]
+hints = [
+  "Sysmon's network connection event (event.code : 3) names the process that made each connection.",
+  "Give both, for example: 192.0.2.1:443",
+]
+
+[[question]]
+n = 6
+points = 150
+contains = ["sleighbeacon/1.0"]
+hints = ["The sensor's web traffic is event.dataset : \"network_traffic.http\". Look at user_agent.original for the C2 server's address."]
+
+[[question]]
+n = 7
+points = 200
+contains = ["nice-db-01", "10.24.50.10"]
+hints = [
+  "After the beacon started, what did ELF-WS-04 connect to inside the network on the SQL Server port, 1433?",
+  "Give both, for example: SERVER-01, 10.0.0.1",
+]
+
+[[question]]
+n = 8
+points = 200
+contains = ["svc_sleigh_sync"]
+hints = [
+  "On NICE-DB-01, look at the logons (event.code : 4624) and failed logons (4625) from ELF-WS-04's address.",
+  "ELF-WS-04's own Security log has the other side: event 4648, a logon with someone else's credentials.",
+]
+
+[[question]]
+n = 9
+points = 300
+contains = ["14", "child-9042"]
+hints = [
+  "SQL Server's audit is event.dataset : \"sim.db_audit\". Only some of the updates to nice_list_2026 set its status.",
+  "ES|QL's GROK takes the child_id out of db.statement. Sort on original_timestamp: @timestamp is when the event was replayed.",
+  "Give both, for example: 3, CHILD-0000",
+]
+
+[[question]]
+n = 10
+points = 300
+contains = ["delete from", "audit_history"]
+hints = [
+  "In the database's audit, event.action says what each statement did.",
+  "The statement is in db.statement. Give it whole.",
+]

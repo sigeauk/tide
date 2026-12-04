@@ -30,7 +30,7 @@
 {%- endmacro %}
 
 {% macro sync_when(run) -%}
-{{ run.started_at.strftime('%d %b %H:%M') if run.started_at else '—' }}
+{{ (run.started_at.strftime('%d %b %H:%M') if run.started_at else '') | or_dash }}
 {%- endmacro %}
 
 {% macro sync_took(run) -%}
@@ -54,8 +54,8 @@
 {%- endif -%}
 {%- endmacro %}
 
-{# The Sync and Sync with mappings items of a page's ⋮ menu (Rule Health, Rule Monitoring), each with
-   a submenu to sync one destination only. Their result goes to the page's #sync-status. #}
+{# Rule Health's Sync and Sync with mappings items of its ⋮ menu, each with a submenu to sync one
+   destination only: the rules only, no checks. Their result goes to the page's #sync-status. #}
 {% macro sync_menu_items(client_siems) -%}
 <div class="rh-more__item-wrap">
     <button name="Sync" type="button" role="menuitem" class="rh-more__item sync-btn"
@@ -87,6 +87,31 @@
             hx-post="/api/rules/sync?force_mapping=true&siem_id={{ dest.id }}&space={{ dest.space }}"
             hx-target="#sync-status" hx-swap="outerHTML" hx-disabled-elt="this">
             {{ icon('database', '14') }}<span>Sync {{ dest.name }} only</span>
+        </button>
+        {% endfor %}
+    </div>
+    {% endif %}
+</div>
+{%- endmacro %}
+
+{# Run checks, the ⋮ item of Rule Monitoring and Rule Tuning: the rules read again, then every check of
+   them (the data, the alerts, the exception lists, GitLab, Elastic's validator), as the maintenance window
+   does overnight. A submenu runs them on one destination only. Its result goes to the page's #sync-status. #}
+{% macro checks_menu_items(client_siems) -%}
+<div class="rh-more__item-wrap">
+    <button name="Run Checks" type="button" role="menuitem" class="rh-more__item sync-btn"
+        title="Read the rules again, then check their data, alerts and exceptions"
+        hx-post="/api/rules/sync?checks=true" hx-target="#sync-status" hx-swap="outerHTML" hx-disabled-elt="this">
+        <span class="sync-default">{{ icon('activity', '15') }}<span>Run checks</span></span>
+        <span class="htmx-indicator">{{ icon('activity', '15') }}<span>Checking&hellip;</span></span>
+    </button>
+    {% if client_siems %}
+    <div class="rh-more__submenu" role="menu">
+        {% for dest in client_siems %}
+        <button name="Run Checks on {{ dest.name }} Only" type="button" role="menuitem" class="rh-more__item"
+            hx-post="/api/rules/sync?checks=true&siem_id={{ dest.id }}&space={{ dest.space }}"
+            hx-target="#sync-status" hx-swap="outerHTML" hx-disabled-elt="this">
+            {{ icon('activity', '14') }}<span>Check {{ dest.name }} only</span>
         </button>
         {% endfor %}
     </div>

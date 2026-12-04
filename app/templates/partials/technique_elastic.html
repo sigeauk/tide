@@ -6,7 +6,8 @@
   copy is offered first) or opens it on the Elastic Rules page.
   Context: own (the rule a technique made from one was made from, listed first; may be
   deprecated), rules, query, technique_ids, technique_url (the technique window's own URL),
-  can_deploy.
+  can_deploy; optional scope_pair (the destination the deploy form opens on: the one a system
+  counts, when it counts only one).
 #}
 {% from "macros/icons.html" import icon %}
 {% from "macros/menu.html" import more_button %}
@@ -23,7 +24,7 @@
         <span class="rh-more__menu" role="menu" hidden>
           {% if can_deploy and not deprecated %}
           <button name="Deploy Elastic Rule" type="button" role="menuitem" class="rh-more__item"
-                  hx-get="/api/elastic/rules/{{ r.rule_id }}/deploy-form?technique_url={{ technique_url | urlencode }}"
+                  hx-get="/api/elastic/rules/{{ r.rule_id }}/deploy-form?technique_url={{ technique_url | urlencode }}{% if scope_pair %}&scope_pair={{ scope_pair | urlencode }}{% endif %}"
                   hx-target="#modal-container" hx-swap="innerHTML" hx-include="unset"
                   title="Deploy it to one of this client's destinations">{{ icon('rocket', '14') }}<span>Deploy</span></button>
           {% endif %}

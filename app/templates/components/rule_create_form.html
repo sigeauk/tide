@@ -356,7 +356,7 @@
             hx-post="/api/rules/{{ rule.rule_id }}/restore?siem_id={{ siem_id }}&space={{ space }}"
             hx-target="#rule-action-result"
             hx-include="#replacement-scope"
-            hx-confirm="Recreate this rule in the selected destination? It comes back disabled, so nothing starts alerting until you enable it.">Restore in Elastic</button>
+            data-confirm-title="Restore in Elastic" data-confirm-label="Restore" hx-confirm="Recreate this rule in the selected destination? It comes back disabled, so nothing starts alerting until you enable it.">Restore in Elastic</button>
         </div>
       </div>
       {% endif %}

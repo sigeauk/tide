@@ -91,14 +91,14 @@
       <div class="modal-actions">
         <button name="Delete Copy" type="button" class="btn btn-danger mr-auto"
                 hx-post="/api/promotion/{{ rule_id | urlencode }}/delete-copy?{{ copy_qs }}" {{ reply() }} hx-disabled-elt="this"
-                hx-confirm="Delete the custom copy, &quot;{{ copy_name }}&quot;, in Kibana? Its past alerts stay in Kibana; {{ shown_label }} is not changed.">{{ icon_text('trash-2', 'Delete the copy', '13') }}</button>
+                data-confirm-title="Delete the copy" data-confirm-label="Delete" hx-confirm="Delete the custom copy, &quot;{{ copy_name }}&quot;, in Kibana? Its past alerts stay in Kibana; {{ shown_label }} is not changed.">{{ icon_text('trash-2', 'Delete the copy', '13') }}</button>
         {{ leave() }}
         <button name="Keep Both" type="button" class="btn btn-secondary"
                 hx-post="/api/promotion/{{ rule_id | urlencode }}/own-rule-id?{{ copy_qs }}" {{ reply() }} hx-disabled-elt="this"
-                hx-confirm="Give the copy its own rule id? TIDE creates it again in Kibana under a new rule id and deletes it under the old one. Its past alerts and runs stay in Kibana with the old one.">{{ icon_text('copy', 'Keep both', '13') }}</button>
+                data-confirm-title="Keep both" data-confirm-label="Keep both" hx-confirm="Give the copy its own rule id? TIDE creates it again in Kibana under a new rule id and deletes it under the old one. Its past alerts and runs stay in Kibana with the old one.">{{ icon_text('copy', 'Keep both', '13') }}</button>
         <button name="Keep Both Disable Elastic" type="button" class="btn btn-secondary"
                 hx-post="/api/promotion/{{ rule_id | urlencode }}/own-rule-id?{{ copy_qs }}&amp;then=disable" {{ reply() }} hx-disabled-elt="this"
-                hx-confirm="Give the copy its own rule id, then disable {{ shown_label }}? TIDE creates the copy again in Kibana under a new rule id and deletes it under the old one. Its past alerts and runs stay in Kibana with the old one.">{{ icon_text('copy', "Keep both and disable Elastic's" if prebuilt else 'Keep both and disable the original', '13') }}</button>
+                data-confirm-title="Keep both and disable the original" data-confirm-label="Keep both" hx-confirm="Give the copy its own rule id, then disable {{ shown_label }}? TIDE creates the copy again in Kibana under a new rule id and deletes it under the old one. Its past alerts and runs stay in Kibana with the old one.">{{ icon_text('copy', "Keep both and disable Elastic's" if prebuilt else 'Keep both and disable the original', '13') }}</button>
       </div>
     </div>
     {% else %}

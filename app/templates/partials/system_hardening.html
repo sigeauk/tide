@@ -21,7 +21,7 @@
                     <tbody>
                     {% for c in p.failing %}
                     <tr>
-                        <td class="mono">{{ c.cis_ids | join(', ') or '-' }}</td>
+                        <td class="mono">{{ c.cis_ids | join(', ') | or_dash }}</td>
                         <td>{{ c.title }}</td>
                         <td>{{ c.failing }} of {{ c.devices }}</td>
                     </tr>

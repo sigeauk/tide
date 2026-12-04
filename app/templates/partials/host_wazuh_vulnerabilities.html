@@ -22,11 +22,11 @@
         {% for v in wazuh_vulns %}
         <tr>
             <td class="mono">{% if v.kev %}<a href="/cve/{{ v.cve_id }}" title="In CISA's Known Exploited Vulnerabilities catalogue: open its page">{{ v.cve_id }}</a> <span class="badge badge-danger badge--xs">Known exploited</span>{% else %}<span title="{{ v.description or '' }}">{{ v.cve_id }}</span>{% endif %}</td>
-            <td><span class="status-pill status-{{ {'Critical': 'danger', 'High': 'danger', 'Medium': 'warning', 'Low': 'muted'}.get(v.severity, 'muted') }}">{{ v.severity or '-' }}</span></td>
-            <td>{{ v.cvss if v.cvss is not none else '-' }}</td>
+            <td>{% if v.severity %}<span class="status-pill status-{{ {'Critical': 'danger', 'High': 'danger', 'Medium': 'warning', 'Low': 'muted'}.get(v.severity, 'muted') }}">{{ v.severity }}</span>{% else %}{{ '' | or_dash }}{% endif %}</td>
+            <td>{{ v.cvss | or_dash }}</td>
             <td class="mono" title="{{ v.package }} {{ v.version or '' }}">{{ v.package }} {{ v.version or '' }}</td>
-            <td class="text-muted fs-sm">{{ v.condition or '-' }}</td>
-            <td class="text-muted fs-sm" title="Wazuh detected it {{ v.detected_at.strftime('%Y-%m-%d') if v.detected_at else '' }}">{{ v.first_seen.strftime('%Y-%m-%d') if v.first_seen else '-' }}</td>
+            <td class="text-muted fs-sm">{{ v.condition | or_dash }}</td>
+            <td class="text-muted fs-sm" title="Wazuh detected it {{ v.detected_at.strftime('%Y-%m-%d') if v.detected_at else '' }}">{{ (v.first_seen.strftime('%Y-%m-%d') if v.first_seen else '') | or_dash }}</td>
         </tr>
         {% endfor %}
         </tbody>

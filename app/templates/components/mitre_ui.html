@@ -113,7 +113,7 @@
 {% set title = coverage_title(c) if c else 'No ATT&CK techniques are recorded for it, so there is nothing to cover' %}
 <div class="score-ring score-ring--{{ tone }}" style="--score: {{ c.pct if c else 0 }}" title="{{ title }}" role="img"
      aria-label="{{ 'Coverage ' ~ c.pct ~ ' percent' if c else 'No coverage to measure' }}">
-    <span class="score-ring__value">{{ c.pct if c else '–' }}</span>
+    <span class="score-ring__value">{{ c.pct if c else '—' }}</span>
 </div>
 {%- endmacro %}
 

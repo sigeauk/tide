@@ -84,7 +84,7 @@
                 <div class="rh-more__sep" role="separator"></div>
                 <button name="Delete Dashboard" type="button" role="menuitem" class="rh-more__item rh-more__item--danger"
                         hx-post="/api/dashboard/{{ dashboard.id }}/delete" hx-include="unset"
-                        hx-confirm="Delete the dashboard “{{ dashboard.name }}” for everyone on {{ client_name }}? This can't be undone.">{{ icon('trash-2', '14') }}<span>Delete</span></button>
+                        data-confirm-title="Delete dashboard" data-confirm-label="Delete" hx-confirm="Delete the dashboard “{{ dashboard.name }}” for everyone on {{ client_name }}? This can't be undone.">{{ icon('trash-2', '14') }}<span>Delete</span></button>
                 {% endif %}
             </div>
         </div>

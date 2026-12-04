@@ -38,7 +38,7 @@ ATT&CK, NIST 800-53, the SigmaHQ rules and Elastic's detection rules and hunting
 
 | What | When | Where |
 |------|------|-------|
-| Rule sync from your SIEMs | When someone clicks **Sync**, or in the maintenance window if it is turned on | Rule Health; Management → Maintenance window |
+| Rule sync from your SIEMs | When someone clicks **Sync** (the rules) or **Run checks** (the rules and their checks), or in the maintenance window if it is turned on | Rule Health, Rule Monitoring, Rule Tuning; Management → Maintenance window |
 | Threat Landscape actors | Only when someone chooses **Sync threats** | Threat Landscape |
 | Rule-log export | Daily, at each SIEM's scheduled time, if turned on | Management → Integrations, a SIEM's card → Rule Logging |
 | Backups | Daily, at the scheduled time, if turned on; or in the maintenance window | Management → Backups |
@@ -52,7 +52,7 @@ Nothing else runs in the background. Outside the maintenance window, a rule sync
 
 Out of hours, the maintenance window keeps Rule Monitoring current, backs up, and reclaims the disk space database files never give back on their own. It is off until a super admin turns it on in **Settings → Management → Maintenance window**: tick **Run the maintenance window**, choose the days and the start time (server time) and the steps, and **Save**. **Run now** runs it straight away. The steps run in this order, one client at a time:
 
-1. **Sync every client**: each client's destinations, as **Sync** does. A client already syncing is skipped. Each sync is listed in **Diagnostics → Sync activity**, by *maintenance window*.
+1. **Sync every client**: each client's destinations, as **Run checks** does: the rules, then their data, alerts and exceptions, which on a busy SIEM is what takes the time. A client already syncing is skipped. Each sync is listed in **Diagnostics → Sync activity**, by *maintenance window*.
 2. **Back up**: the backup **Backups** makes. While the window runs it, it replaces the daily backup schedule; how many to keep is still set under **Backups**.
 3. **Reclaim space**: a database file of at least 200 MB that compacting would make 30% or more smaller is compacted. Compacting needs the files closed, so TIDE restarts: every signed-in page says when, 15 minutes ahead, with **Delay 30 minutes** (up to 2 hours in all, then **Postpone to the next window**). At the restart, TIDE compacts each file as it starts, before opening any, the same way as [by hand](#reclaiming-disk-space): checked table by table, and left untouched if a check fails. The original is kept beside it as `<file>.duckdb.pre-compact-<time>`, until the file is next compacted. TIDE is back within a few minutes. The panel's **Restart now** and **Postpone to the next window** do the same for a super admin.
 
@@ -69,17 +69,19 @@ In **Rule Health**, the **⋮** menu holds the sync options for the client you h
 - **Sync** reads the rules from every destination (a SIEM and one of its spaces) linked to the client. Hover over it to sync one destination only.
 - **Sync with mappings** does the same, and also asks each SIEM again which fields its indexes have. Use it after changing index mappings. A normal sync only rechecks index patterns not checked in the last 24 hours.
 
+These read the rules only, so a rule made in Kibana is in TIDE in seconds. The checks behind Rule Monitoring and Rule Tuning (whether each rule's data is arriving, its alerts and their outcomes, the exception lists, GitLab's issues and Elastic's validator) are **Run checks**, in those pages' **⋮** menu, which reads the rules again and then checks them. On a busy SIEM it takes minutes, so the [maintenance window](#the-maintenance-window) runs it overnight; Rule Monitoring's **Last synced** card says beneath when the checks last ran.
+
 You can leave the page while a sync runs. The **Last synced** card shows when the client's rules were last synced. A sync that didn't finish cleanly is shown under the page title:
 
 | Result | What it means |
 |--------|---------------|
 | **Done** | Every destination answered and its rules were read. |
-| **Done, steps failed** | The rules were read, but a step TIDE runs afterwards failed, such as cleaning up score history; the result names it, and Rule Monitoring lists it until a sync's steps succeed. |
+| **Done, steps failed** | The rules were read, but a step TIDE runs afterwards failed, such as cleaning up score history; the result names it, and Rule Monitoring lists it until a sync's steps succeed (a check's, until the checks run again). |
 | **Partly done** | Some destinations didn't answer; the result names them. Their rules keep their last state and show **SIEM offline**. |
 | **Failed** | The sync stopped with an error, shown with the reason. |
 | **Interrupted** | TIDE restarted while the sync ran. |
 
-For anything but **Done**, **Retry** runs the same sync again over the same destinations. Every sync is also listed in **Diagnostics → Sync activity** for 90 days.
+For anything but **Done**, **Retry** runs the same sync again over the same destinations, with the checks if it ran them. Rule Monitoring and Rule Tuning show the last run of the checks. Every sync is also listed in **Diagnostics → Sync activity** for 90 days.
 
 When the client has a GitLab backup project whose backups aren't paused, a sync ends by backing up the rules of the destinations it read that the project backs up (see [Rule backup](CLIENTS.md#rule-backup)). A backup that fails, for example because GitLab didn't answer, shows as **Done, steps failed**, and changes nothing in the project.
 
@@ -94,7 +96,7 @@ Syncs run when someone starts one. TIDE's figures for a destination are as of it
 
 ## OpenCTI connectors
 
-A connector links TIDE to an OpenCTI. A super admin adds it once in **Management → Integrations** (**Add integration** → **OpenCTI**), with OpenCTI's address and an API token; each client that should use it links it from the client's page (**Linked CTI Connectors → ⋮ → Manage connectors**). **Sync threats** in **Threat Landscape**'s **⋮** menu then adds the intrusion sets of the client's OpenCTI to ATT&CK's actors, for that client only, and shows how much of each one's techniques your rules cover. Each sync replaces the client's OpenCTI actors with what OpenCTI holds then; if an OpenCTI doesn't answer, the client keeps the actors it had until a sync reaches it. **Create baseline**, in an actor's window, turns its techniques into a baseline.
+A connector links TIDE to an OpenCTI. A super admin adds it once in **Management → Integrations** (**Add integration** → **OpenCTI**), with OpenCTI's address and an API token; each client that should use it links it from the client's page (**Linked CTI Connectors → Add connector**). **Sync threats** in **Threat Landscape**'s **⋮** menu then adds the intrusion sets of the client's OpenCTI to ATT&CK's actors, for that client only, and shows how much of each one's techniques your rules cover. Each sync replaces the client's OpenCTI actors with what OpenCTI holds then; if an OpenCTI doesn't answer, the client keeps the actors it had until a sync reaches it. **Create baseline**, in an actor's window, turns its techniques into a baseline.
 
 - **Connection status.** A connector shows **Active** when its last connection test passed, **Failed** when it didn't (hover for the reason), or **Untested**. **Test connection**, in its card's **⋮**, asks OpenCTI for its version, as a sync would connect.
 
@@ -281,7 +283,7 @@ The file is rewritten and checked table by table before it replaces the original
 - **Checks:** **Run all checks**, or one, for every client or one. Each finding says what it means and what to do. Checks only read data. The two database health checks (a client's database, and TIDE's own) copy the database and test every table's indexes on the copy, so they take a while on a large database and run only on their own **Run**.
 - **Look up:** everything TIDE holds for one rule, user or destination, with names and spaces shown exactly as stored, so stray spaces or invisible characters are marked.
 - **Memory** (super admins only): the host's CPUs and memory, how much TIDE uses, and each open database: how much it holds in memory against its limit (`TIDE_DUCKDB_MEMORY_LIMIT`, see [Settings](CONFIGURATION.md#optional)), its temporary files, its file sizes and the tables it holds most rows in; and how many out-of-memory errors ([D566](ERRORS.md#d566)) there were in the last 24 hours, and how many times a checkpoint was put off. A client's database is listed while the client is in use.
-- **Sync activity:** every rule and Threat Landscape sync for the last 90 days, with the error code of one that failed or missed a destination, and **Retry**. A rule sync's time opens **Steps of this sync**: each step, such as reading a space's rules from Kibana, the field catalogue, alert counts or Elastic's validator, with what it covered and how long it took, so you can see where a slow sync spends its time.
+- **Sync activity:** every rule and Threat Landscape sync for the last 90 days (a rule sync that ran the checks too is **Rule sync and checks**), with the error code of one that failed or missed a destination, and **Retry**. A rule sync's time opens **Steps of this sync**: each step, such as reading a space's rules from Kibana, the field catalogue, alert counts or Elastic's validator, with what it covered and how long it took, so you can see where a slow sync spends its time.
 - **Recent errors:** the newest errors in TIDE's log, each with its [error code](ERRORS.md), and how many of each code there were in the last 24 hours. Each code links to what it means. A check whose findings are an error, such as a client's missing database file (D404), names its code too.
 - **Fixes:** some checks offer a fix. Fixes are off for every client until a super admin turns on **Allow diagnostic fixes** for it. A fix shows what it will change first, copies the client's database to `data/diagnostics-backups/` before changing anything, and can be undone.
 - **Database files with no client:** database files in `data/` that belong to no client, such as those of a client deleted before TIDE 6.4.0 (which left them behind) or an old CTI database. **Delete these files** lists them again and, once you type the word it asks for, deletes them for good (super admins only).

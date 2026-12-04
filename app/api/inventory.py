@@ -41,7 +41,7 @@ from fastapi import APIRouter, File, Form, HTTPException, Query, Request, Upload
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from app.api.deps import ActiveClient, CurrentUser, RequireUser
 from app.inventory_engine import (
-    get_system_steps,
+    get_system_steps, in_client,
     add_classification, add_cve_technique_override, add_host, add_host_software,
     add_software, add_system,
     add_cve_detection, remove_cve_detection, get_cve_detections,
@@ -1925,7 +1925,8 @@ def api_delete_baseline(request: Request, baseline_id: str, user: RequireUser, c
     """Delete a template. Systems keep their own copies of it."""
     if not get_template(baseline_id, client_id=client_id):
         raise HTTPException(status_code=404, detail="Baseline not found")
-    delete_playbook(baseline_id, client_id=client_id, actor=_actor(user))
+    if not delete_playbook(baseline_id, client_id=client_id, actor=_actor(user)):
+        raise HTTPException(status_code=404, detail="Baseline not found")
     resp = HTMLResponse("")
     resp.headers["HX-Redirect"] = "/baselines"
     return resp
@@ -1949,7 +1950,7 @@ def api_update_baseline(
 def _template_step_or_404(step_id: str, client_id: str) -> Dict[str, Any]:
     """The owner of a template's step. A system's step is edited from its system, never here."""
     owner = get_step_owner(step_id)
-    if not owner or owner["system_id"] or owner["client_id"] != client_id:
+    if not owner or owner["system_id"] or not in_client(owner["client_id"], client_id):
         raise HTTPException(status_code=404, detail="Technique not found")
     return owner
 
@@ -2377,7 +2378,9 @@ def api_system_technique_elastic(request: Request, system_id: str, step_id: str,
                                  client_id: ActiveClient, q: str = Query("")):
     """Elastic rules for a system's technique (see _elastic_suggestions)."""
     _system_step_or_404(system_id, step_id, client_id)
-    return _elastic_suggestions(request, user, step_id, q, f"/api/systems/{system_id}/steps/{step_id}")
+    from app.services.database import get_database_service
+    return _elastic_suggestions(request, user, step_id, q, f"/api/systems/{system_id}/steps/{step_id}",
+                                _system_destination(get_database_service(), client_id, system_id))
 
 
 @router.get("/api/systems/{system_id}/steps/{step_id}/hunts", response_class=HTMLResponse)
@@ -2449,10 +2452,23 @@ def _hunt_destinations(db, client_id: str, system_id: str = "") -> list:
     return dests
 
 
-def _elastic_suggestions(request: Request, user, step_id: str, q: str, technique_url: str):
+def _system_destination(db, client_id: str, system_id: str) -> str:
+    """Where a rule made from this system's technique has to go to count, as the rule form's
+    ``scope_pair`` ("<siem_id>|<space>"): the destination the system's SIEM coverage counts, when
+    only one of the client's destinations a rule can be made on is counted. "" when it counts
+    several or none: the form asks."""
+    from app.inventory_engine import get_system_coverage_destinations
+    from app.services import hunt_runner
+    own = set(get_system_coverage_destinations(system_id, client_id=client_id))
+    counted = [d["value"] for d in hunt_runner.destinations_for(db, client_id) if (d["siem_id"], d["space"]) in own]
+    return counted[0] if len(counted) == 1 else ""
+
+
+def _elastic_suggestions(request: Request, user, step_id: str, q: str, technique_url: str, scope_pair: str = ""):
     """Elastic's bundled rules suggested for a technique from its ATT&CK techniques, or, with
     ``q``, any that match. Deprecated rules are left out. Potential rules -- never coverage; each
-    can be deployed to a linked destination."""
+    can be deployed to a linked destination: ``scope_pair`` is the one its form opens on (a
+    system's, see _system_destination)."""
     from app.services import elastic_rules as er
     from app.services.database import get_database_service
     step = get_playbook_step(step_id)
@@ -2475,7 +2491,7 @@ def _elastic_suggestions(request: Request, user, step_id: str, q: str, technique
                         rules.append(r)
     return _render("partials/technique_elastic.html", request, {
         "own": own, "rules": rules[:50 if q else 25], "query": q, "technique_ids": ids, "technique_url": technique_url,
-        "can_deploy": not user or user.can_write("libraries"),
+        "scope_pair": scope_pair, "can_deploy": not user or user.can_write("libraries"),
     })
 
 
@@ -2717,12 +2733,15 @@ def api_technique_sigma_convert(
 ):
     """Convert a system technique's Sigma rule (see _sigma_convert)."""
     _system_step_or_404(system_id, step_id, client_id)
-    return _sigma_convert(request, user, client_id, sigma_id, pipeline, f"/api/systems/{system_id}/steps/{step_id}")
+    from app.services.database import get_database_service
+    return _sigma_convert(request, user, client_id, sigma_id, pipeline, f"/api/systems/{system_id}/steps/{step_id}",
+                          scope_pair=_system_destination(get_database_service(), client_id, system_id))
 
 
 def _sigma_convert(request: Request, user, client_id: str, sigma_id: str, pipeline: str, technique_url: str,
-                   template: bool = False):
-    """Convert the Sigma rule (Elastic, Lucene) and open the Create rule form filled in with it.
+                   template: bool = False, scope_pair: str = ""):
+    """Convert the Sigma rule (Elastic, Lucene) and open the Create rule form filled in with it, on
+    ``scope_pair`` when given (a system's, see _system_destination).
     Creating the rule does not map it anywhere: mapping it to a technique is a separate step."""
     import yaml
     from app import sigma_helper as sigma_mod
@@ -2746,6 +2765,8 @@ def _sigma_convert(request: Request, user, client_id: str, sigma_id: str, pipeli
             "pipelines": _client_pipelines(client_id), "selected": pipeline, "error": query,
         })
     prefill = rule_form_prefill(yaml.safe_load(raw_yaml) or {}, query, "elasticsearch", "", user.username or "")
+    if scope_pair:
+        prefill["scope_pair"] = scope_pair
     return _templates(request).TemplateResponse(
         request, "components/rule_create_form.html",
         _build_rule_form_context(get_database_service(), client_id, user.username, "/api/rules/create",

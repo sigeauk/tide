@@ -26,7 +26,7 @@ Create a key in TIDE: your name at the bottom of the sidebar → **Settings → 
 - The key is shown **once**, when it's created. Copy it then; TIDE keeps only a hash of it.
 - A key can read the clients its owner belongs to. To give it another client, add its owner to that client in Management.
 - A key stops working while its owner is deactivated, and works again if they're reactivated.
-- Each person sees and revokes their own keys. A client's admins can also revoke the keys of people they manage, and super admins all keys.
+- Each person sees and revokes their own keys, with **⋮ › Revoke** on the key's row. A client's admins can also revoke the keys of people they manage, and super admins all keys.
 
 ---
 

@@ -1,0 +1,46 @@
+# A scenario: what it is, and when it happened. The folder's name is its id. Its events are made up for it
+# by test/sim_tinsel_breach_events.py, which writes logs/, noise/ and manifest.json beside this file, and
+# its noise pack's logs. Change the generator, not those.
+#
+# The story. On 8 December 2026 North Pole Logistics is at the height of its gift dispatch, its network
+# watched by Elastic. At 02:14 UTC an email dressed up as a child's 3D wish list arrives in Santa's shared
+# mailbox. Barnaby, a logistics elf on the night shift (barnaby.elf on ELF-WS-04, 10.24.12.14), opens it,
+# and the threat actor Krampus_0x is in. From there they reach the Naughty-or-Nice database server
+# (NICE-DB-01, 10.24.50.10) and change the table nice_list_2026.
+#
+# The attack, step by step (UTC):
+#   02:14  Initial access: an email from timmy.7@northpole-gifts.xyz to santa@northpole.local, "My Secret
+#          Xmas List!!", links to http://northpole-gifts.xyz/wish?id=8841 (203.0.113.42).
+#   02:17  Execution and command and control: Outlook on ELF-WS-04 opens the link in msedge.exe, which
+#          saves C:\Users\barnaby.elf\AppData\Local\Temp\WishList_Viewer.exe; Barnaby runs it from Edge.
+#          It beacons over HTTPS on port 8443 to c2.krampus-lair.org (198.51.100.77), as SleighBeacon/1.0.
+#   02:29  Lateral movement: whoami /all and net user on ELF-WS-04; sqlcmd to NICE-DB-01 as barnaby.elf is
+#          refused (4625); cmdkey /list shows the service account svc_sleigh_sync's password saved for the
+#          server, and sqlcmd logs on with it from 02:33 (4648 on ELF-WS-04, 4624 on NICE-DB-01).
+#   02:41  Impact and anti-forensics: 14 rows of nice_list_2026 are set from NAUGHTY to NICE, the first
+#          CHILD-9042 (Timmy Turner-Vance); at 02:46 a DELETE on audit_history removes the application's
+#          record of the changes. SQL Server's own audit still has every statement.
+
+title = "Operation Tinsel Breach: Santa's Workshop"   # short, for lists (the questions' heading is in questions.md)
+date = "08 December 2026"
+environment = "northpole-logistics"       # whose network the logs come from (made up)
+source = "Events made for the scenario"
+licence = "CC0-1.0"
+
+# The attack, in original time (UTC): what a replay sends at noise quiet and normal.
+window = ["2026-12-08T02:10:00Z", "2026-12-08T03:05:00Z"]
+
+# Kept in the pack either side of the window, so a replay can start earlier or end later.
+lead = "30m"
+
+# At noise busy, this noise pack (sim/noise/<id>/: the same network, earlier that night) is laid over the span.
+noise_packs = ["northpole-08dec-nightshift"]
+# The attacker's addresses, domains, files, user agent, handle and hashes: none of them is in the noise
+# (the generator, and cicd_sim_tinsel_breach_events.py, check that).
+attacker = ["timmy.7@northpole-gifts.xyz", "northpole-gifts.xyz", "c2.krampus-lair.org", "198.51.100.77",
+            "203.0.113.42", "WishList_Viewer.exe", "SleighBeacon/1.0", "krampus_0x",
+            "a0fe913193a3726eed1ca41e78801e59", "b41f983cc7f5a403e7639b05625c7715b288285a9638d48a94045670c1072175"]
+
+# The noise levels (quiet, normal, busy) at which every answer has been checked: a replay into Elastic,
+# every search in answers.md run on it (test/sim_tinsel_breach_live.py). The Run page shows them.
+checked_at = ["quiet", "normal", "busy"]   # 4 December 2026: 10 of 10 at each level

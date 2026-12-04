@@ -1,6 +1,7 @@
 {#
   The Last synced card, the same on Rule Health, Rule Monitoring and a Dashboard's Rule Health
-  section. Context: last_sync (rule_issues.freshness: at, stale, days), keys, link.
+  section. Context: last_sync (rule_issues.freshness: at, stale, days; on Rule Monitoring also checks and
+  checked, when the checks last ran: sync_runs.last_checked), keys, link.
 #}
 {% from "macros/metrics.html" import metric_card %}
 {% set ls = last_sync | default({}) %}
@@ -8,8 +9,10 @@
     <p class="metric-value{{ ' danger' if ls.stale }}">{{ ls.at.strftime('%d %b') if ls.at else '—' }}</p>
     <p class="metric-label">Last synced</p>
     <p class="metric-sub">{% if ls.stale %}<span class="text-danger">{{ ls.stale }} stale</span>{% elif ls.at %}{{ ls.at.strftime('%H:%M') }}{% else %}Never{% endif %}</p>
+    {% if ls.checks %}<p class="metric-sub">Checked {{ ls.checked.strftime('%d %b %H:%M') if ls.checked else 'never' }}</p>{% endif %}
     <div class="metric-tip" role="tooltip">
         {% if ls.at %}The newest sync of this client's destinations: {{ ls.at.strftime('%Y-%m-%d %H:%M') }}.{% else %}This client's destinations have never been synced.{% endif %}
         A destination not synced for {{ ls.days | default(7) }} days is stale: what TIDE shows for it may be out of date{% if ls.stale %}, and {{ ls.stale }} {{ 'is' if ls.stale == 1 else 'are' }}{% endif %}.
+        {% if ls.checks %}Beneath: when TIDE last checked the rules' data, alerts and exceptions (Run checks, or the maintenance window overnight){% if ls.checked %}, {{ ls.checked.strftime('%Y-%m-%d %H:%M') }}{% endif %}. What Rule Monitoring found in them is as of then.{% endif %}
     </div>
 {% endcall %}

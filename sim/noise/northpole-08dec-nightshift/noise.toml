@@ -1,0 +1,12 @@
+# A shared noise pack: routine traffic laid over a scenario at noise busy. Its events are made up, by
+# test/sim_tinsel_breach_events.py, which writes logs/ and manifest.json beside this file.
+
+title = "North Pole Logistics, 8 December 2026, night shift"
+environment = "northpole-logistics"        # it fits only scenarios from the same network
+source = "Events made for the scenario"
+licence = "CC0-1.0"
+
+# What it holds, in original time (UTC): the night shift's first 100 minutes, 00:00-01:40, before Operation
+# Tinsel Breach's span (01:40-03:35): every workstation, the toy-inventory sync, the Nice-List review app and
+# the letters to Santa. The generator checks none of the attacker is in it.
+window = ["2026-12-08T00:00:00Z", "2026-12-08T01:40:00Z"]

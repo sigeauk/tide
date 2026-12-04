@@ -2360,12 +2360,8 @@ a:hover { color: var(--color-primary); }
 .space-picker__row  { display: flex; align-items: center; gap: 0.4rem; padding: 0.2rem var(--sp-sm); cursor: pointer; font-size: var(--fs-md); }
 .space-picker__name { opacity: 0.6; }
 
-/* Management → Users: the clients a user belongs to, and the Add Local User form. */
+/* Management → Users: the clients a user belongs to. */
 .mgmt-client-checklist { padding: var(--sp-ms); margin-top: var(--sp-sm); background: var(--color-bg-base); border-radius: var(--radius-sm); }
-.inset-form {
-  display: grid; grid-template-columns: 1fr 1fr; gap: var(--sp-ms); margin-top: var(--sp-ms);
-  padding: var(--sp-md); background: var(--color-bg-base); border-radius: var(--radius-md);
-}
 .table-group-row { font-weight: 600; background: var(--color-bg-elevated); padding: var(--sp-sm); }
 .table-scroll    { overflow: auto; max-height: 60vh; border: var(--border-card); border-radius: var(--radius-sm); }
 .auto-grid       { display: grid; grid-template-columns: repeat(auto-fit, minmax(20rem, 1fr)); gap: var(--sp-md); }
@@ -3910,10 +3906,6 @@ a.metric-card--link:focus-visible { outline: 2px solid var(--color-primary); out
   gap: 0.5rem;
   flex-wrap: wrap;
 }
-.add-user-details summary {
-  list-style: none;
-}
-.add-user-details summary::-webkit-details-marker { display: none; }
 .add-user-form .form-input {
   width: 100%;
   padding: 0.5rem 0.65rem;
@@ -7463,6 +7455,9 @@ body.rt-resizing { cursor: col-resize; user-select: none; }
 .bulk-check input { width: 1rem; height: 1rem; margin: 0; cursor: pointer; accent-color: var(--color-primary); }
 .rule-browser-page:not(.bulk-on) .rules-table .rt-check { display: none; }
 .rules-table td.rt-check { text-align: center; padding-left: 0; padding-right: 0; }
+/* Settings → Management → Users: its ticks always show (the bulk bar comes with the first tick). */
+.mapping-table .bulk-check { display: inline-flex; }
+.mapping-table .rt-check { width: 2.5rem; padding-left: 0; padding-right: 0; text-align: center; }
 .rule-card { position: relative; }
 .rule-card > .bulk-check { position: absolute; top: 0.5rem; left: 0.55rem; z-index: 2; }
 .bulk-on .rule-card .rc-head { padding-left: 1.5rem; }
@@ -8140,7 +8135,6 @@ textarea.rmon-md { display: block; width: 100%; height: 14rem; min-height: 6rem;
 .preferences-grid.preferences-grid--two { grid-template-columns: 1fr 1fr; gap: 1rem; }
 .profile-form { display: flex; flex-direction: column; gap: 0.55rem; max-width: 420px; }
 .form-input.api-key-label-input { min-width: 220px; max-width: 320px; font-size: 0.85rem; }
-.api-key-owner { font-family: var(--font-mono); font-size: 0.75rem; }
 .api-key-reveal { display: block; margin-top: 0.5rem; padding: 0.5rem; background: var(--color-bg-secondary); border-radius: var(--radius-sm); word-break: break-all; user-select: all; }
 .user-reset-input { max-width: 180px; font-size: 0.75rem; }
 .role-matrix-group { font-weight: 600; background: var(--color-bg-elevated); padding: 0.5rem; }
@@ -8243,7 +8237,6 @@ textarea.rmon-md { display: block; width: 100%; height: 14rem; min-height: 6rem;
 @media (max-width: 768px) { .cve-detail-split { grid-template-columns: 1fr; } }
 .cve-detect-footer { border-top: 1px solid var(--color-border-muted); padding-top: 0.75rem; margin-top: 0.5rem; }
 .cve-mitre-pills { display: inline-flex; align-items: center; gap: 0.3rem; vertical-align: middle; }
-.cve-mitre-x { padding: 0.15rem 0.35rem; font-size: 0.65rem; line-height: 1; border-radius: 3px; }
 .cve-mitre-add { margin-top: 0.75rem; display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; border-top: 1px solid var(--color-border-muted); padding-top: 0.75rem; }
 .cve-mitre-input { font-size: 0.78rem; padding: 0.25rem 0.5rem; width: 160px; }
 .aff-search { max-width: 320px; font-size: 0.85rem; }
@@ -8252,7 +8245,6 @@ textarea.rmon-md { display: block; width: 100%; height: 14rem; min-height: 6rem;
 .host-card.aff-host-card { min-height: 140px; }
 .aff-host-section { border-top: 1px solid var(--color-border-muted); padding-top: 0.4rem; margin-top: 0.4rem; }
 .aff-host-section--dashed { border-top: 1px dashed var(--color-border-muted); padding-top: 0.35rem; margin-top: 0.35rem; }
-.aff-remove-btn { padding: 0 0.15rem; font-size: 0.55rem; line-height: 1; border: none; color: var(--color-danger); cursor: pointer; }
 .btn.aff-blindspot-btn { font-size: 0.65rem; padding: 0.15rem 0.4rem; color: var(--color-text-muted); border-color: var(--color-border-muted); }
 
 /* CVE overview (pages/inventory/cve_overview.html, partials/cve_overview_table.html) */
@@ -8537,6 +8529,7 @@ textarea.rmon-md { display: block; width: 100%; height: 14rem; min-height: 6rem;
 .sim-start__list > .sim-choice { padding: 0.45rem 0.75rem; border-bottom: 1px solid var(--color-border-muted); }
 .sim-start__list > .sim-choice:last-child { border-bottom: 0; }
 .sim-start__list > .sim-choice:hover { background: var(--color-bg-hover); }
+.sim-start__list > [hidden] { display: none; }   /* a row its search box (list.filter) leaves out */
 .sim-start__actions { padding-top: 1rem; border-top: 1px solid var(--color-border-muted); }
 .sim-choice { align-items: flex-start; }
 .sim-subhead { font-size: 0.95rem; margin: 1.25rem 0 0.5rem; }

@@ -324,7 +324,7 @@ def create_tenant_db(
     try:
         from app.inventory_engine import seed_default_playbooks
         with tenant_context_for(client_id):
-            seed_default_playbooks()
+            seed_default_playbooks(client_id)
     except Exception as e:
         logger.warning(f"Default baselines not seeded for {db_filename}: {e}")
 

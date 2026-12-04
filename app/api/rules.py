@@ -1910,8 +1910,12 @@ async def sync_rules(
     force_mapping: bool = Query(False),
     siem_id: Optional[str] = Query(None),
     space: Optional[str] = Query(None),
+    checks: bool = Query(False),
 ):
     """Trigger an immediate per-tenant sync of rules from Elastic.
+
+    Rule Health's Sync reads the rules only; ``checks`` (Run checks, on Rule Monitoring and Rule Tuning)
+    runs the checks of them too, as the maintenance window does overnight (run_elastic_sync).
 
     Always scoped to the active tenant. The cross-tenant ``scope=all``
     fallback was removed in 4.1.13 — detection rules are per-tenant, so a
@@ -1923,35 +1927,38 @@ async def sync_rules(
     the ask small. Only a destination actually linked to this client is
     accepted, so a stray id can't be used to probe another tenant's SIEM.
     """
-    return _start_rule_sync(db, user, client_id, force_mapping, siem_id, space)
+    return _start_rule_sync(db, user, client_id, force_mapping, siem_id, space, checks=checks)
 
 
 @router.post("/sync/retry/{run_id}", response_class=HTMLResponse)
 async def retry_rule_sync(request: Request, run_id: str, db: DbDep, user: RequireUser, client_id: ActiveClient):
-    """Run a failed, partial or interrupted rule sync again, over the same destination and with
-    the same mapping re-check. Anyone who can press Sync can retry; the run must be this client's."""
+    """Run a failed, partial or interrupted rule sync again, over the same destination, with the same
+    mapping re-check and the checks if it ran them. Anyone who can press Sync can retry; the run must be
+    this client's."""
     from app.services import sync_runs
     run = sync_runs.get(run_id)
     if not run or run["client_id"] != client_id or run["sync_kind"] != "rules":
         return HTMLResponse('<div id="sync-status" class="sync-tracker sync-error"><span>That sync wasn\'t found for this client.</span></div>')
     scope = run.get("scope") or {}
     return _start_rule_sync(db, user, client_id, bool(scope.get("force_mapping")), scope.get("siem_id"),
-                            scope.get("space"), retry_of=run_id)
+                            scope.get("space"), retry_of=run_id, checks=sync_runs.ran_checks(run))
 
 
 @router.get("/sync/last", response_class=HTMLResponse)
-def last_rule_sync(request: Request, user: RequireUser, client_id: ActiveClient):
+def last_rule_sync(request: Request, user: RequireUser, client_id: ActiveClient, checks: bool = Query(False)):
     """Rule Health's notice when this client's last rule sync failed, partly finished or was
-    interrupted: why, and Retry. Empty when it went fine (the Last synced card says when)."""
+    interrupted: why, and Retry. Empty when it went fine (the Last synced card says when). ``checks``
+    (Rule Monitoring, Rule Tuning): the last that ran the checks."""
     from app.services import sync_runs
     return request.app.state.templates.TemplateResponse(
-        request, "partials/rules/last_sync.html", {"run": sync_runs.last_rule_sync(client_id)})
+        request, "partials/rules/last_sync.html", {"run": sync_runs.last_rule_sync(client_id, checks=checks)})
 
 
 def _start_rule_sync(db, user, client_id: str, force_mapping: bool, siem_id: Optional[str], space: Optional[str],
-                     retry_of: Optional[str] = None) -> HTMLResponse:
-    """Start a rule sync for the active client and return its live tracker: Rule Health's Sync and
-    Retry share it. ``siem_id``/``space`` (both or neither) narrow it to one linked destination."""
+                     retry_of: Optional[str] = None, checks: bool = False) -> HTMLResponse:
+    """Start a rule sync for the active client and return its live tracker: Rule Health's Sync, Run checks
+    and Retry share it. ``siem_id``/``space`` (both or neither) narrow it to one linked destination;
+    ``checks`` runs the checks after the rules (kept in the run's scope, so Retry does too)."""
     import asyncio
     from app.main import scheduled_sync, _start_sync_job
 
@@ -1969,16 +1976,14 @@ def _start_rule_sync(db, user, client_id: str, force_mapping: bool, siem_id: Opt
                 '<span>That destination isn\'t linked to this client.</span></div>'
             )
 
-    if dest_name:
-        label = f"Initialising full mapping sync for {dest_name}…" if force_mapping else f"Initialising sync for {dest_name}…"
-    else:
-        label = "Initialising full mapping sync…" if force_mapping else "Initialising sync…"
+    what = "checks" if checks else "full mapping sync" if force_mapping else "sync"
+    label = f"Initialising {what}{' for ' + dest_name if dest_name else ''}…"
     job_id = _start_sync_job(client_id, message=label, actor=user.username, retry_of=retry_of,
                              scope={"force_mapping": force_mapping, "siem_id": only_siem_id, "space": only_space,
-                                    "destination": dest_name})
+                                    "destination": dest_name, "checks": checks})
 
     asyncio.create_task(scheduled_sync(force_mapping=force_mapping, client_id=client_id, job_id=job_id,
-                                       only_siem_id=only_siem_id, only_space=only_space))
+                                       only_siem_id=only_siem_id, only_space=only_space, checks=checks))
 
     # Return live sync tracker that polls for status; its "complete" answer (/api/sync/status)
     # refreshes the grid and the metrics (syncComplete, rule_health.js).
@@ -1989,7 +1994,7 @@ def _start_rule_sync(db, user, client_id: str, force_mapping: bool, siem_id: Opt
         '     hx-swap="outerHTML"'
         '     class="sync-tracker sync-running">'
         '    <span class="sync-spinner"></span>'
-        '    <span>Sync starting…</span>'
+        f'    <span>{"Checks starting…" if checks else "Sync starting…"}</span>'
         '</div>'
     )
 
@@ -3290,7 +3295,7 @@ def sync_single_rule(db, client_id: str, rule_id: str, siem_id: Optional[str], s
     if is_wazuh(db.get_siem_inventory_item(siem_id)):
         # Wazuh gives its rules all at once (a couple of seconds): the rule's destination is read again.
         from app.services.sync import run_elastic_sync
-        count = run_elastic_sync(client_id, only_siem_id=siem_id, only_space=space)
+        count = run_elastic_sync(client_id, only_siem_id=siem_id, only_space=space, checks=False)
         if count is None or count < 0:
             return 502, "Could not read the rule from Wazuh: see the sync report.", ""
         after = db.get_rule_by_id(rule_id, space, siem_id=siem_id, client_id=client_id)
@@ -3463,7 +3468,7 @@ async def restore_rule(
     import asyncio
     from app.services.sync import run_elastic_sync
     await asyncio.get_running_loop().run_in_executor(
-        None, lambda: run_elastic_sync(client_id)
+        None, lambda: run_elastic_sync(client_id, checks=False)
     )
     db.remap_rule_references(
         rule_id, new_rule_id, client_id,
